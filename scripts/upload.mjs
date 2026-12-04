@@ -112,13 +112,17 @@ process.on("SIGINT", () => {
 });
 
 const dirty = new Set();
+const saved = new Set();
 let saving = null;
 let lastSave = Date.now();
 function save() {
   saving ??= (async () => {
     const names = [...dirty];
     dirty.clear();
-    for (const name of names) await writeManifest(name, manifests.get(name));
+    for (const name of names) {
+      await writeManifest(name, manifests.get(name));
+      saved.add(name);
+    }
     lastSave = Date.now();
   })().finally(() => (saving = null));
   return saving;
@@ -166,8 +170,8 @@ await pool(
 await saving;
 await save();
 
-const names = [...manifests.keys()].map((name) => `manifests/${name}`).join(", ");
-console.log(`${slug}: uploaded ${done - failures.length} of ${toSend.length}${stopping ? " (stopped early)" : ""}; saved ${names}`);
+const names = [...saved].sort().map((name) => `manifests/${name}`).join(", ");
+console.log(`${slug}: uploaded ${done - failures.length} of ${toSend.length}${stopping ? " (stopped early)" : ""}; ${names ? `saved ${names}` : "no manifest changed"}`);
 for (const failure of failures.slice(0, 20)) console.log(`  failed ${failure}`);
 if (failures.length > 20) console.log(`  … and ${failures.length - 20} more`);
 process.exitCode = failures.length ? 1 : stopping ? 130 : 0;
