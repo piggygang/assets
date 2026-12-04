@@ -1,0 +1,16 @@
+# dependencies
+/node_modules
+
+# the store token lives only in .env.local
+.env*
+!.env.example
+
+# keys never enter the repo
+*keypair*.json
+id.json
+
+# vercel
+.vercel
+
+.DS_Store
+*.tmp

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "outputDirectory": "public",
+  "rewrites": [
+    {
+      "source": "/:prefix(piggy-sol-gang|piggy-girl-gang|pig-mud|piggy-gang|collections)/:path*",
+      "destination": "https://rk2cjjujjgvqwsmy.public.blob.vercel-storage.com/:prefix/:path*"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [{ "key": "Access-Control-Allow-Origin", "value": "*" }]
+    }
+  ]
+}
