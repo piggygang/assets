@@ -68,9 +68,10 @@ export function rpc(url) {
       }
       if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
       const body = await res.json();
-      // An error the node answers with (rpcCode) means it did the call and refused it; a
-      // sendTransaction refused so was not sent.
-      if (body.error) throw Object.assign(new Error(`${method}: ${body.error.message}`), { rpcCode: body.error.code });
+      // An error the node answers with (rpcCode) means it did this attempt and refused it, so a
+      // sendTransaction refused on its first attempt was not sent. On a later attempt (retried),
+      // an earlier one may have reached the node and sent it all the same.
+      if (body.error) throw Object.assign(new Error(`${method}: ${body.error.message}`), { rpcCode: body.error.code, retried: attempt > 1 });
       return body.result;
     }
   };

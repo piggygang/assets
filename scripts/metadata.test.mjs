@@ -91,6 +91,13 @@ test("rollbackTargets sends each recorded mint from its manifest URI back to its
   ]);
 });
 
+test("planUris rolls a mint back to an empty URI, and refuses a target with no URI at all", () => {
+  const targets = rollbackTargets([{ key: "A", mint: "M1", newUri: NEW_URI }], [{ mint: "M1", uri: "" }]);
+  const { pending } = planUris({ targets, rows: [nft({ metadata: { uri: NEW_URI } })], authority: AUTHORITY });
+  assert.deepEqual(pending.map((p) => [p.mint, p.uri, p.newUri]), [["M1", NEW_URI, ""]]);
+  assert.throws(() => planUris({ targets: [{ key: "A", mint: "M1", newUri: null }], rows: [nft()], authority: AUTHORITY }), /A: no URI to set/);
+});
+
 // The mainnet samples' shapes, as decodeMetadata gives them.
 const UA = AUTHORITY;
 const PSG = {

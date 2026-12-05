@@ -60,7 +60,7 @@ const [slug] = positionals;
 if (positionals.length !== 1 || !opts.cluster || !opts.authority) fail(USAGE);
 if (!CLUSTERS.includes(opts.cluster)) fail(`--cluster ${opts.cluster}: expected one of ${CLUSTERS.join(", ")}`);
 const limit = opts.limit === undefined ? Infinity : Number(opts.limit);
-if (!(limit === Infinity || (Number.isInteger(limit) && limit > 0))) fail("--limit: a whole number above 0");
+if (opts.limit !== undefined && !(Number.isInteger(limit) && limit > 0)) fail("--limit: a whole number above 0");
 
 // The manifest says which files the domain serves: a mint without its JSON there gets no URI.
 const set = setsOf(slug).json;

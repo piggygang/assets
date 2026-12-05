@@ -134,7 +134,9 @@ if (toMint.length) console.log(`minting ${toMint.length} fixtures on ${cluster}`
 await pool(toMint, CONCURRENCY, async (r) => {
   const dataFile = path.join(dir, "nft-data", `${r.shape}-${r.n}.json`);
   await writeJson(dataFile, fixtureData(samples[r.shape], { n: r.n, mint: r.mint, standIns: standInAddresses }));
-  const { code, out } = await run(METABOSS, ["mint", "one", "-r", url, "-k", keys.authority.file, "-d", dataFile, "-R", r.owner, "--mint-path", mintFile(r)]);
+  // The data file has no primary-sale flag: Metaboss sets it only when told to.
+  const sale = samples[r.shape].metadata.primarySaleHappened ? ["--primary-sale-happened"] : [];
+  const { code, out } = await run(METABOSS, ["mint", "one", "-r", url, "-k", keys.authority.file, "-d", dataFile, "-R", r.owner, "--mint-path", mintFile(r), ...sale]);
   const minted = /Mint account: "?([1-9A-HJ-NP-Za-km-z]{32,44})/.exec(out)?.[1];
   if (code === 0 && minted === r.mint) console.log(`  minted ${r.shape} #${r.n} ${r.mint}`);
   else failures.push(`${r.shape} #${r.n} ${r.mint}: metaboss mint one exited ${code}\n${indent(out)}`);

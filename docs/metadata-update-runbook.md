@@ -161,7 +161,7 @@ pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
 - **`--rate`.** Start at the default, 5. After a batch of 1,000 with fewer than 20 to retry, it may go to 10.
 - **`--retries`.** The default, 2 more rounds, is enough while transactions land.
 - **Not landing.** If a round prints more than a tenth of its mints `to retry`, send the next batch at `--priority 1000000`.
-- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice.
+- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice. It then checks each of those that landed byte for byte, as the killed run would have, and stops (exit 4) before sending anything if one changed more than the URI.
   - The first Ctrl-C stops sending and waits for the transactions in flight.
   - A second Ctrl-C quits at once.
 - **The journal.** Keep `$RUN/sent.jsonl` until the collection passes its check: it is how the next run knows what the last one left open.
@@ -226,6 +226,7 @@ pnpm uris $SLUG --cluster mainnet-beta --authority $UA --rollback --check [the s
 ```
 
 - **What it plans.** A rollback plans only mints now at their manifest URI. One at any other URI is blocked, not overwritten.
+- **If the check exits 1,** plan and send the rollback again. An update that a killed run left in flight can land after the rollback was planned, and the plan left that mint out because it was still at its old URI.
 - **Files.** It rewrites `send.json` and `plan.json`, and leaves the record as it is.
 - **Cost.** It costs what the update did.
 

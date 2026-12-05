@@ -10,6 +10,7 @@ import {
   metadataAddress,
   metadataLayout,
   redact,
+  rpc,
   UPDATE_METADATA_ACCOUNT_V2,
   updateUriData,
   uriUpdateProblems,
@@ -112,6 +113,17 @@ test("clusterOf goes by the genesis hash, and calls anything else on this machin
   assert.equal(await clusterOf(answering(GENESIS["mainnet-beta"]), "http://127.0.0.1:8899"), "mainnet-beta");
   assert.equal(await clusterOf(answering("abc"), "http://127.0.0.1:8899"), "localnet");
   assert.match(await clusterOf(answering("abc"), "https://rpc.example.invalid"), /unknown cluster/);
+});
+
+test("rpc marks a refusal that answers a retry, since an earlier attempt may have got through", async (t) => {
+  const answers = [];
+  t.mock.method(globalThis, "fetch", async () => answers.shift());
+  const refusal = () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32002, message: "This transaction has already been processed" } });
+  const call = rpc("https://rpc.example.invalid");
+  answers.push(refusal());
+  await assert.rejects(call("sendTransaction"), { rpcCode: -32002, retried: false });
+  answers.push(new Response("", { status: 503, headers: { "retry-after": "0.001" } }), refusal());
+  await assert.rejects(call("sendTransaction"), { rpcCode: -32002, retried: true });
 });
 
 test("redact takes an RPC URL and its API key out of text", () => {
