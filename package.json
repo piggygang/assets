@@ -6,9 +6,16 @@
   "scripts": {
     "upload": "node --env-file-if-exists=.env.local scripts/upload.mjs",
     "verify": "node scripts/verify.mjs",
-    "test": "node --test"
+    "uris": "node --env-file-if-exists=.env.local scripts/uris.mjs",
+    "send-uris": "node --env-file-if-exists=.env.local scripts/send-uris.mjs",
+    "localnet": "node --env-file-if-exists=.env.local scripts/localnet.mjs",
+    "fixtures": "node --env-file-if-exists=.env.local scripts/fixtures.mjs",
+    "rehearse": "node --env-file-if-exists=.env.local scripts/rehearse.mjs",
+    "test": "node --test",
+    "metaboss:install": "bash scripts/install-metaboss.sh"
   },
   "dependencies": {
+    "@solana/kit": "^8.6.0",
     "@vercel/blob": "^2.9.0"
   },
   "packageManager": "pnpm@11.21.0",

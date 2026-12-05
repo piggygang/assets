@@ -1,7 +1,9 @@
-// What upload.mjs and verify.mjs share: the store layout, the cache policy and the manifests.
+// What the scripts share: the store layout, the cache policy, the manifests and small file helpers.
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getAddressDecoder } from "@solana/kit";
 
 export const REPO = path.resolve(import.meta.dirname, "..");
 export const MANIFESTS = path.join(REPO, "manifests");
@@ -187,4 +189,55 @@ export function sample(items, n) {
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy.slice(0, n);
+}
+
+/** Reads a JSON file, or returns `fallback` when there is none. */
+export async function readJson(file, fallback) {
+  const text = await fs.readFile(file, "utf8").catch(missingAsNull);
+  return text === null ? fallback : JSON.parse(text);
+}
+
+/** Writes a JSON file whole or not at all: a stopped run never leaves half a file. */
+export async function writeJson(file, value) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`);
+  await fs.rename(`${file}.tmp`, file);
+}
+
+/** The address of a Solana CLI keypair file: the last 32 of its 64 bytes are the public key. */
+export async function addressOfKeypair(file) {
+  const bytes = Uint8Array.from(JSON.parse(await fs.readFile(file, "utf8")));
+  if (bytes.length !== 64) throw new Error(`${file}: not a keypair file`);
+  return getAddressDecoder().decode(bytes.subarray(32));
+}
+
+/** Makes a keypair file, readable by its owner only, unless there is one; returns its address. */
+export async function newKeypair(file) {
+  if (!(await fs.stat(file).catch(missingAsNull))) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const { code, out } = await run("solana-keygen", ["new", "--no-bip39-passphrase", "--silent", "--outfile", file]);
+    if (code !== 0) throw new Error(`solana-keygen new exited ${code}:\n${out}`);
+    await fs.chmod(file, 0o600);
+  }
+  return addressOfKeypair(file);
+}
+
+/**
+ * Runs a command and collects what it prints, stdout and stderr together. `interruptAfter`
+ * (ms) sends it `signal` (SIGINT, what Ctrl-C sends, unless told otherwise); `env` adds to the
+ * environment it inherits. Resolves with the exit code, or the signal that ended it.
+ */
+export function run(command, args, { cwd, env, interruptAfter, signal = "SIGINT" } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env: env && { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.stderr.on("data", (chunk) => (out += chunk));
+    const timer = interruptAfter && setTimeout(() => child.kill(signal), interruptAfter);
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, out: out.replaceAll("\r", "\n") });
+    });
+  });
 }
