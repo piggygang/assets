@@ -19,11 +19,12 @@
 // COMPUTE_UNITS and pays 5,000 lamports plus priority × COMPUTE_UNITS / 10^6. --rate caps the
 // transactions sent per second (default 5). On mainnet-beta it asks before sending, unless --yes.
 //
-// Each transaction goes into sent.jsonl beside the plan before it is sent, and its outcome after.
+// Each transaction goes into sent.jsonl beside the plan before it is sent, with the account's bytes
+// as read, and its outcome after: a landing only once the account has been read back and checked.
 // Ctrl-C stops sending, waits for the transactions in flight and exits 130. A run killed outright
 // can leave some open in the journal; the next run waits for those to land or expire before it
-// reads anything, so no mint is sent twice. Running a plan again sends only what is still at its
-// old URI.
+// reads anything, so no mint is sent twice, and checks each one that landed as its run would have.
+// Running a plan again sends only what is still at its old URI.
 //
 // Exit: 0 every mint is at its new URI, or burned; 1 some are not, after the last round; 2 nothing
 // sent (arguments, cluster, key, balance, not confirmed); 3 some mints refused; 4 stopped because
@@ -105,12 +106,25 @@ const perTransaction = BASE_FEE + Math.ceil((COMPUTE_UNITS * priority) / 1e6);
 const budget = [{ programAddress: COMPUTE_BUDGET, data: littleEndian(2, COMPUTE_UNITS, 4) }];
 if (priority) budget.push({ programAddress: COMPUTE_BUDGET, data: littleEndian(3, priority, 8) });
 
-// Transactions an earlier run sent and did not see through.
+// Transactions an earlier run sent and did not see through. Each one that landed gets the check
+// that run did not get to: its account must be the bytes it was sent for, with the new URI.
 const earlier = await openTransactions();
 if (earlier.length) {
   console.log(`waiting for ${earlier.length} transactions an earlier run left open to land or expire`);
-  const outcomes = [...(await settle(earlier, { history: true })).values()];
-  console.log(`  ${["landed", "failed", "expired"].map((e) => `${outcomes.filter((o) => o.event === e).length} ${e}`).join(", ")}`);
+  const outcomes = await settle(earlier, { history: true });
+  console.log(`  ${["landed", "failed", "expired"].map((e) => `${[...outcomes.values()].filter((o) => o.event === e).length} ${e}`).join(", ")}`);
+  const landed = earlier.filter((e) => outcomes.get(e.signature).event === "landed");
+  const after = await readBack(landed.map((e) => e.mint), Math.max(0, ...landed.map((e) => outcomes.get(e.signature).slot)));
+  const stops = [];
+  for (const [i, e] of landed.entries()) {
+    const problems = uriUpdateProblems(Buffer.from(e.before, "base64"), after[i].metadataBytes, e.to);
+    await journal({ signature: e.signature, ...outcomes.get(e.signature), ...(problems.length && { problems }) });
+    if (problems.length) stops.push(`\nSTOP: the update of ${e.mint} changed more than its URI:\n  ${problems.join("\n  ")}`);
+  }
+  if (stops.length) {
+    console.error(`${stops.join("")}\nNothing was sent. Roll that mint back and find out why before going on.`);
+    process.exit(4);
+  }
 }
 
 const updates = plan.updates;
@@ -215,11 +229,13 @@ async function runChunk(list) {
     sent.map((s) => s.item.u.mint),
     slot,
   );
+  const checked = [];
   sent.forEach((s, i) => {
     const { u, row } = s.item;
     const now = after[i].metadataBytes;
     const outcome = outcomes.get(s.signature);
     const problems = uriUpdateProblems(row.metadataBytes, now, u.to);
+    if (outcome?.event === "landed") checked.push({ signature: s.signature, ...outcome, ...(problems.length && { problems }) });
     if (!problems.length) return finish(u, "updated", null, counts);
     const unchanged = now && Buffer.compare(Buffer.from(now), Buffer.from(row.metadataBytes)) === 0;
     if (unchanged && outcome?.event !== "landed") {
@@ -229,6 +245,7 @@ async function runChunk(list) {
     }
     halts.push({ mint: u.mint, problems: unchanged ? ["it landed, and the account did not change"] : problems });
   });
+  for (const entry of checked) await journal(entry);
   return counts;
 }
 
@@ -238,7 +255,10 @@ function finish(u, result, reason, counts) {
   counts[result]++;
 }
 
-/** Signs and sends one update, journaled first. A node that refuses it means it was not sent. */
+/**
+ * Signs and sends one update, journaled first with the account's bytes as read. A node that
+ * refuses it at the first attempt means it was not sent.
+ */
 async function send(item) {
   const { u, row } = item;
   const lifetime = await latestBlockhash();
@@ -259,29 +279,35 @@ async function send(item) {
   const transaction = await signTransactionMessageWithSigners(message);
   const signature = getSignatureFromTransaction(transaction);
   const lastValidBlockHeight = Number(lifetime.lastValidBlockHeight);
-  await journal({ event: "sent", mint: u.mint, to: u.to, signature, lastValidBlockHeight });
+  await journal({ event: "sent", mint: u.mint, to: u.to, signature, lastValidBlockHeight, before: row.metadataBytes.toString("base64") });
   try {
     await call("sendTransaction", [getBase64EncodedWireTransaction(transaction), { encoding: "base64", preflightCommitment: "confirmed" }]);
   } catch (err) {
     const error = redact(err.message, url);
-    if (err.rpcCode !== undefined) {
+    if (err.rpcCode !== undefined && !err.retried) {
       await journal({ event: "rejected", signature, error });
       return { item, signature, lastValidBlockHeight, rejected: true, error };
     }
-    // The call failed on the way, so the transaction may or may not be out: settle() finds out.
+    // The call failed on the way, or was refused only when tried again, so the transaction may
+    // or may not be out: settle() finds out.
   }
   return { item, signature, lastValidBlockHeight };
 }
 
 /**
  * Waits until each transaction has landed (confirmed), failed on chain or expired (the chain is
- * past its last valid block height without it), journals each outcome, and returns them by
- * signature. `history` looks past the recent status cache, for transactions of an earlier run.
+ * past its last valid block height without it), and returns the outcomes by signature. It
+ * journals failures and expiries; the caller journals a landing once it has read the account
+ * back and checked it. `history` looks past the recent status cache, for transactions of an
+ * earlier run.
  */
 async function settle(sent, { history = false } = {}) {
   const open = new Map(sent.map((s) => [s.signature, s]));
   const outcomes = new Map();
   while (open.size) {
+    // The height before the statuses: a transaction still unconfirmed in statuses read after the
+    // chain passed its last valid block height can no longer land.
+    const height = await call("getBlockHeight", [{ commitment: "confirmed" }]);
     const signatures = [...open.keys()];
     for (let i = 0; i < signatures.length; i += 256) {
       const { value } = await call("getSignatureStatuses", [signatures.slice(i, i + 256), { searchTransactionHistory: history }]);
@@ -292,8 +318,6 @@ async function settle(sent, { history = false } = {}) {
         open.delete(signature);
       });
     }
-    if (!open.size) break;
-    const height = await call("getBlockHeight", [{ commitment: "confirmed" }]);
     for (const [signature, s] of open) {
       if (height <= s.lastValidBlockHeight) continue;
       outcomes.set(signature, { event: "expired" });
@@ -301,7 +325,7 @@ async function settle(sent, { history = false } = {}) {
     }
     if (open.size) await sleep(1000);
   }
-  for (const [signature, outcome] of outcomes) await journal({ signature, ...outcome });
+  for (const [signature, outcome] of outcomes) if (outcome.event !== "landed") await journal({ signature, ...outcome });
   return outcomes;
 }
 

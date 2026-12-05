@@ -44,7 +44,8 @@ export function classify(row, { authority, newUri, from }) {
 export function planUris({ targets, rows, authority, limit = Infinity }) {
   const planned = rows.map((row, i) => {
     const { key, newUri, from } = targets[i];
-    if (!newUri) throw new Error(`${key}: no URI to set`);
+    // A rollback may restore an empty URI: Token Metadata caps its length, and nothing more.
+    if (typeof newUri !== "string") throw new Error(`${key}: no URI to set`);
     return { mint: row.mint, key, ...classify(row, { authority, newUri, from }), uri: row.metadata?.uri ?? null, newUri, slot: row.slot };
   });
   const counts = Object.fromEntries(STATUSES.map((s) => [s, planned.filter((p) => p.status === s).length]));
