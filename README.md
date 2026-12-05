@@ -57,6 +57,25 @@ pnpm verify <slug>
 
 `manifests/<slug>.images.sha256`, `manifests/<slug>.json.sha256` and `manifests/collections.sha256` record what the store holds. They use sha256sum's format with store paths, the same as the PIG-217 backup's manifests, so `diff` compares an upload with the backup and `shasum -a 256 -c` checks a local copy. `pnpm upload` writes them. Commit them after each upload, and don't edit them by hand.
 
+## Pointing the on-chain URIs here
+
+Each NFT's metadata account names its JSON's URI, so moving a collection here means rewriting that URI on every live mint, signed by the update authority. The tools below plan, send, rehearse and check it; [docs/metadata-update-runbook.md](docs/metadata-update-runbook.md) is the procedure.
+
+```sh
+pnpm uris <slug> --cluster mainnet-beta --authority <pubkey>              # plan
+pnpm send-uris runs/mainnet-beta/<slug>/send.json --keypair <file>        # send: the operator, on mainnet
+pnpm uris <slug> --cluster mainnet-beta --authority <pubkey> --check      # check
+pnpm localnet                     # a local validator holding copies of mainnet NFTs
+pnpm metaboss:install             # the pinned Metaboss, which mints the fixtures
+pnpm fixtures --cluster devnet    # rehearsal NFTs shaped like each collection
+pnpm rehearse --cluster devnet    # every check the runbook relies on
+```
+
+- `pnpm uris` reads every mint in `manifests/<slug>.json.sha256` and its metadata account from the chain, and never signs. It sorts each mint into done, pending, burned, blocked or missing, and writes `runs/<cluster>/<slug>/send.json` (the pending mints, at most `--limit`, each with its URI now and its new one), `rollback-uris.json` (each mint's URI from before its first update) and `plan.json`. `--owner <wallet>` keeps the mints a wallet holds, for the first small stage, and `--rollback` plans the way back from `rollback-uris.json`. `--check` writes nothing and exits 1 while a live mint is pending; a blocked or missing mint exits 3.
+- `pnpm send-uris` sends a plan, one UpdateMetadataAccountV2 transaction per mint, which copies every field of the account but the URI byte for byte. It reads each account again before it signs: a mint already done or burned is skipped, and one that changed since the plan is refused. After the update it reads each account back, and anything changed besides the URI stops the run (exit 4). Each transaction goes into `sent.jsonl` beside the plan. Ctrl-C lets the transactions in flight finish, and running the plan again sends only what is left. Metaboss isn't used for the update: its UpdateV1 needs a master edition, and no Piggy Girl Gang mint has one.
+- RPC URLs come from `MAINNET_RPC_URL` and `DEVNET_RPC_URL` in `.env.local`, else the public endpoints. `--cluster localnet` uses the validator `pnpm localnet` starts, which costs no devnet SOL. That validator holds copies of real mainnet NFTs, with the update authority swapped for a local key. It is the only way to rehearse Piggy Girl Gang's accounts, since nothing mints that shape any more.
+- A mainnet run's `rollback-uris.json` is committed with the run. Everything else under `runs/` and `.tools/` stays out of git.
+
 ## Old Piggy Girl Gang paths
 
 The store still holds `piggy-girl-gang-images/<mint>.png` and `piggy-girl-gang-json/<mint>.json`, and the domain doesn't serve them. They stay until PIG-207 points the on-chain URIs at this domain and the indexer, Explorer and the raffles fixtures stop using them.
