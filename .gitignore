@@ -9,6 +9,16 @@
 *keypair*.json
 id.json
 
+# the pinned metaboss build (pnpm metaboss:install), and the rehearsal keys and fixtures
+/.tools
+
+# plans and Metaboss cache files; a cache file can hold the RPC URL with its API key. Only a
+# mainnet run's rollback-uris.json is kept: the URIs it overwrote, data of record like manifests/
+/runs/*
+!/runs/mainnet-beta/
+/runs/mainnet-beta/*/*
+!/runs/mainnet-beta/*/rollback-uris.json
+
 # vercel
 .vercel
 
