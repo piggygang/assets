@@ -1,5 +1,5 @@
-# dependencies
-/node_modules
+# cargo build output
+/target
 
 # the store token lives only in .env.local
 .env*
@@ -9,7 +9,7 @@
 *keypair*.json
 id.json
 
-# the pinned metaboss build (pnpm metaboss:install), and the rehearsal keys and fixtures
+# the pinned metaboss build (scripts/install-metaboss.sh), and the rehearsal keys and fixtures
 /.tools
 
 # plans and Metaboss cache files; a cache file can hold the RPC URL with its API key. Only a

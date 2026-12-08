@@ -2,7 +2,7 @@
 # Installs the pinned Metaboss at .tools/bin/metaboss (PIG-204). The runbook calls that path,
 # never a metaboss on PATH, so every run uses this exact build.
 #
-#   pnpm metaboss:install
+#   bash scripts/install-metaboss.sh
 #
 # Metaboss is built from crates.io with its own Cargo.lock (--locked), so every dependency is
 # the one its release pinned, and cargo checks each crate's checksum. Its Solana crates link

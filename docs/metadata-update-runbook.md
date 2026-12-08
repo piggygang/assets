@@ -4,13 +4,13 @@ This is how a collection's live NFTs get their metadata URI moved to `https://as
 
 ## What changes, and what doesn't
 
-One field changes on each live NFT: the `uri` in its Token Metadata account. `pnpm send-uris` sends Token Metadata's `UpdateMetadataAccountV2`, one transaction per mint, signed by the update authority `7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV`. The instruction copies everything else from the account as it stands: name, symbol, royalty, creators with their verified flags, collection and uses. The program leaves the primary-sale flag, mutability, edition nonce and token standard alone. After each update the sender reads the account back. If any byte but the URI changed, it stops the run (exit 4). The account keeps its 607 bytes, so no rent moves.
+One field changes on each live NFT: the `uri` in its Token Metadata account. `cargo send-uris` sends Token Metadata's `UpdateMetadataAccountV2`, one transaction per mint, signed by the update authority `7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV`. The instruction copies everything else from the account as it stands: name, symbol, royalty, creators with their verified flags, collection and uses. The program leaves the primary-sale flag, mutability, edition nonce and token standard alone. After each update the sender reads the account back. If any byte but the URI changed, it stops the run (exit 4). The account keeps its 607 bytes, so no rent moves.
 
 Metaboss is not used for the update. Its `update uri-all` sends `UpdateV1`, which needs a master edition, and no Piggy Girl Gang mint has one. Without the edition account, `UpdateV1` sets their token standard to FungibleAsset, and marketplaces stop treating them as NFTs. Metaboss only mints the rehearsal's fixtures.
 
 ## What the rehearsal showed
 
-`pnpm rehearse --cluster localnet` ran on 2026-12-05. The validator ran mainnet's Token Metadata program, cloned from mainnet, holding:
+The rehearsal ran on localnet on 2026-12-05, first on the tools in Node (`pnpm rehearse --cluster localnet`), then again after their port to Rust (`cargo rehearse --cluster localnet`). The validator ran mainnet's Token Metadata program, cloned from mainnet, holding:
 
 - 60 fixtures, 20 shaped like each collection;
 - 16 copies of real mainnet NFTs, the update authority swapped for a local key.
@@ -21,7 +21,7 @@ The copies cover every account shape on mainnet:
 - Piggy SOL Gang's and Pig Mud's are NonFungible with a master edition.
 - 16 Piggy SOL Gang mints, the ones that were on shdw-drive, have a master edition and no token standard.
 
-Every check passed:
+Every check passed, on both:
 
 - **Burns.** A mint burned before the plan is left out of it. One burned after the plan is reported and gets no transaction.
 - **Changed since the plan.** A mint whose URI changed after the plan is refused, with no transaction, and the next plan takes it up from its new URI.
@@ -30,12 +30,12 @@ Every check passed:
 - **Dropped transactions.** An RPC that dropped 7 of 20 sends while reporting them sent: they expired, the next round sent them again, and all 20 updated with 27 transactions.
 - **Reruns.** Sending each collection's first plan again sends nothing.
 - **Rollback.** One mint went back to the URI in `rollback-uris.json` and forward again. Rolling back the copies left every account byte for byte as mainnet has it.
-- **Acceptance.** `pnpm uris --check` passes for all three: each live mint's on-chain URI is its manifest URI.
+- **Acceptance.** `cargo uris --check` passes for all three: each live mint's on-chain URI is its manifest URI.
 - **Byte for byte.** Each copy's update changed only the URI and kept its token standard.
 
-124 transactions were sent and 117 landed, one per update; the other 7 were the dropped ones, which expired and cost nothing. Each update used 30,749–34,119 compute units, and the sender asks for 45,000. The fee at priority 0 was 5,000 lamports, the base fee for one signature.
+On the Rust tools and a fresh validator, 100 transactions were sent and 93 landed, one per update; the other 7 were the dropped ones, which expired and cost nothing. Each update used 30,749–34,119 compute units, the same range as on Node, and the sender asks for 45,000. The fee at priority 0 was 5,000 lamports, the base fee for one signature. A second run on the same validator first put back the 58 fixtures the first had left at new URIs, then passed every check again.
 
-One more update on a copy, at priority 200,000, paid exactly 14,000 lamports. The fee was the only balance that moved: the metadata account's lamports stayed the same.
+One more update on a copy, at priority 200,000, paid exactly 14,000 lamports and used 33,814 compute units, on either version of the tools. The fee was the only balance that moved: the metadata account's lamports stayed the same.
 
 The devnet rehearsal hasn't run yet: the devnet wallet `9EBVBG2qBrZe95EWzA2rBxXghPUeDBB7pKwSYiYcabMA` has no SOL. Its results go in the [Results](#results) table.
 
@@ -67,7 +67,7 @@ Each batch also takes about a minute to plan. A chunk with an expired transactio
 
 - **Gates.** PIG-204 is done: green on devnet, and this runbook reviewed.
 - **The collection's files.**
-  - The JSON and images are uploaded, and `pnpm verify <slug>` passes in full, without `--sample`.
+  - The JSON and images are uploaded, and `cargo verify <slug>` passes in full, without `--sample`.
   - The JSON must sit at `<slug>/json/<mint>.json`. The planner reads each manifest key as a mint address, so a key that isn't one shows up as missing.
 - **RPC.** Use a paid mainnet endpoint, set as `MAINNET_RPC_URL` in `.env.local`. The public RPC throttles `sendTransaction` and drops more. `--rate` must stay within what the plan allows for `sendTransaction`. The run makes a little more than `--rate` requests a second in all.
 - **The key.**
@@ -79,7 +79,7 @@ Each batch also takes about a minute to plan. A chunk with an expired transactio
   - The operator runs the commands and holds the key.
   - The checker reads each plan before it is sent, and checks stage 1 on an explorer, the marketplaces and the indexer.
 - **A team wallet** holding at least 10 of the collection's NFTs, for stage 1.
-- **Tools.** Node 24 and `pnpm install` in this repo. No Solana CLI is needed for the update.
+- **Tools.** Rust through rustup: `rust-toolchain.toml` pins the version, and rustup installs it on first use. Run `cargo build --locked --release` in this repo beforehand, so the first command of the day doesn't wait for a build. No Solana CLI is needed for the update.
 
 ## Per collection
 
@@ -96,8 +96,8 @@ Run one `send-uris` at a time per collection. Don't edit `send.json` by hand: pl
 ### 1. Preflight
 
 ```sh
-pnpm verify $SLUG
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --check
+cargo verify $SLUG
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --check
 ```
 
 In the indexer repo (the public RPC serves every call it makes):
@@ -116,8 +116,8 @@ Go on only if all of these hold:
 ### 2. Stage 1: ten team-owned NFTs
 
 ```sh
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --owner $TEAM --limit 10
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --owner $TEAM --limit 10
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
 ```
 
 Before typing `yes`, the checker opens `$RUN/send.json`. It should hold 10 updates, each going from the mint's URI now to `https://assets.piggygang.net/$SLUG/json/<that mint>.json`. The send should end with `10 updated … 10 transactions sent, 10 paid for, 0.000140 SOL` and exit 0.
@@ -131,10 +131,10 @@ Then test a rollback on one of the ten. This is PIG-25's check, and it costs two
 
 ```sh
 echo '["<one of the ten mints>"]' > $RUN/one.json
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --rollback --mints $RUN/one.json
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000   # the old URI is back: check on the explorer
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --mints $RUN/one.json
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000   # forward again
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback --mints $RUN/one.json
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000   # the old URI is back: check on the explorer
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --mints $RUN/one.json
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000   # forward again
 ```
 
 Record both runs' summary lines in [Results](#results). If anything in stage 1 looks wrong, stop: see [Stop conditions](#stop-conditions).
@@ -144,15 +144,15 @@ Record both runs' summary lines in [Results](#results). If anything in stage 1 l
 First a batch of 100:
 
 ```sh
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --limit 100
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --limit 100
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
 ```
 
 Then batches of 1,000, until the plan says `0 pending`:
 
 ```sh
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --limit 1000
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --limit 1000
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
 ```
 
 - **Between batches.**
@@ -169,7 +169,7 @@ pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
 ### 4. Check and record
 
 ```sh
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --check
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --check
 ```
 
 This is the acceptance check: every live mint's on-chain URI equals its manifest URI. It must exit 0 and print `every live mint points at https://assets.piggygang.net`.
@@ -205,9 +205,9 @@ Stop means: no more sends for this collection until the cause is understood. The
 
 | what you see | what it means | do |
 |---|---|---|
-| `pnpm verify` fails | a file the URIs will point at isn't served as uploaded | fix the upload first |
+| `cargo verify` fails | a file the URIs will point at isn't served as uploaded | fix the upload first |
 | the authority check exits 1 or 2 | who can sign has changed, or it could not be checked | stop |
-| `pnpm uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; `$RUN/plan.json` lists each one with the reason |
+| `cargo uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; `$RUN/plan.json` lists each one with the reason |
 | `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why |
 | `send-uris` exits 3 | mints refused, changed since the plan | plan again; if that exits 3, stop |
 | `send-uris` exits 1 twice for the same mints | transactions aren't landing | stop; check the RPC and the reasons it printed |
@@ -220,9 +220,9 @@ Stop means: no more sends for this collection until the cause is understood. The
 Every mint a plan ever listed is in `$RUN/rollback-uris.json`, with the URI it had before its first update. To put some or all of them back:
 
 ```sh
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --rollback [--mints <file with a JSON array of mints>] [--owner <wallet>]
-pnpm send-uris $RUN/send.json --keypair $KEY --priority 200000
-pnpm uris $SLUG --cluster mainnet-beta --authority $UA --rollback --check [the same --mints or --owner]   # exits 0: every live mint is back at its recorded URI
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback [--mints <file with a JSON array of mints>] [--owner <wallet>]
+cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback --check [the same --mints or --owner]   # exits 0: every live mint is back at its recorded URI
 ```
 
 - **What it plans.** A rollback plans only mints now at their manifest URI. One at any other URI is blocked, not overwritten.
@@ -246,7 +246,10 @@ Fill in one row per run. Take the counts and SOL from `send-uris`' summary line.
 
 | date | collection | stage | priority | rate | updated | sent | paid for | SOL | time | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|---|
-| 2026-12-05 | localnet, all three | the rehearsal | 0 | 5 | 117 | 124 | 117 | 0.000585 | | fixtures and mainnet copies; 7 dropped by the test RPC, sent again; 30,749–34,119 compute units |
-| 2026-12-05 | localnet, one copy | a check at priority 200,000 | 200,000 | 5 | 1 | 1 | 1 | 0.000014 | | 33,814 compute units; no balance but the fee payer's moved |
+| 2026-12-05 | localnet, all three | the rehearsal, Node tools | 0 | 5 | 117 | 124 | 117 | 0.000585 | | fixtures and mainnet copies; 7 dropped by the test RPC, sent again; 30,749–34,119 compute units |
+| 2026-12-05 | localnet, one copy | a check at priority 200,000, Node tools | 200,000 | 5 | 1 | 1 | 1 | 0.000014 | | 33,814 compute units; no balance but the fee payer's moved |
+| 2026-12-05 | localnet, all three | the rehearsal, Rust tools | 0 | 5 | 93 | 100 | 93 | 0.000465 | | a fresh validator; 7 dropped by the test RPC, sent again; 30,749–34,119 compute units |
+| 2026-12-05 | localnet, all three | the rehearsal again, same validator, Rust tools | 0 | 5 | 149 | 156 | 149 | 0.000745 | | put back the 58 fixtures the run before left at new URIs, then as above |
+| 2026-12-05 | localnet, one copy | a check at priority 200,000, Rust tools | 200,000 | 5 | 1 | 1 | 1 | 0.000014 | | 33,814 compute units; no balance but the fee payer's moved |
 | | devnet, all three | the rehearsal | | | | | | | | waiting on devnet SOL |
 | | | | | | | | | | | |
