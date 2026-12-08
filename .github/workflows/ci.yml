@@ -12,17 +12,17 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      # Installs the toolchain and components rust-toolchain.toml pins.
+      - run: rustup toolchain install --no-self-update
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
+      - uses: Swatinem/rust-cache@v2
 
-      - run: pnpm install --frozen-lockfile
+      - run: cargo fmt --check
 
-      - run: pnpm test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+      - run: cargo test --locked

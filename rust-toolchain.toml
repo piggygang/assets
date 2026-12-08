@@ -1,0 +1,5 @@
+# The toolchain the tools and the pinned Metaboss (scripts/install-metaboss.sh) both build with.
+[toolchain]
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
