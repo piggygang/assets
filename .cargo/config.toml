@@ -1,0 +1,10 @@
+# One alias per tool, so `cargo upload <slug> --from <dir>` runs `assets upload <slug> --from <dir>`.
+# --locked builds with Cargo.lock as committed, so every run uses the dependencies that were reviewed.
+[alias]
+upload = "run --locked --release -- upload"
+verify = "run --locked --release -- verify"
+uris = "run --locked --release -- uris"
+send-uris = "run --locked --release -- send-uris"
+localnet = "run --locked --release -- localnet"
+fixtures = "run --locked --release -- fixtures"
+rehearse = "run --locked --release -- rehearse"
