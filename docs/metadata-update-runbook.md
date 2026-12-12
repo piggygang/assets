@@ -65,7 +65,7 @@ Each batch also takes about a minute to plan. A chunk with an expired transactio
 
 ## Before the first collection
 
-- **Gates.** PIG-204 is done: green on devnet, and this runbook reviewed.
+- **Gates.** PIG-204 is done: the devnet rehearsal has passed, with its row filled in under [Results](#results), and this runbook has been reviewed. Don't start the first collection before both hold. The devnet rehearsal is still pending.
 - **The collection's files.**
   - The JSON and images are uploaded, and `cargo verify <slug>` passes in full, without `--sample`.
   - The JSON must sit at `<slug>/json/<mint>.json`. The planner reads each manifest key as a mint address, so a key that isn't one shows up as missing.
@@ -92,6 +92,8 @@ RUN=runs/mainnet-beta/$SLUG
 ```
 
 Run one `send-uris` at a time per collection. Don't edit `send.json` by hand: plan again instead. Every plan reads the whole collection again, and every send reads each account again before it signs.
+
+Nothing else may change the collection's metadata from its first plan until its check passes: no second `send-uris`, and no other tool or person using the update authority. Each update copies every field but the URI from the account as the sender read it just before signing, and writes them all back. An edit that lands in between would be undone, and the read-back wouldn't catch it, because it compares with that same read.
 
 ### 1. Preflight
 
@@ -207,17 +209,17 @@ Stop means: no more sends for this collection until the cause is understood. The
 |---|---|---|
 | `cargo verify` fails | a file the URIs will point at isn't served as uploaded | fix the upload first |
 | the authority check exits 1 or 2 | who can sign has changed, or it could not be checked | stop |
-| `cargo uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; `$RUN/plan.json` lists each one with the reason |
+| `cargo uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; it prints up to ten of them with the reason. A plan without `--check` lists every one in `$RUN/plan.json`. After a `--check`, which writes nothing, plan again without it for the full list, and don't send that plan |
 | `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why |
 | `send-uris` exits 3 | mints refused, changed since the plan | plan again; if that exits 3, stop |
 | `send-uris` exits 1 twice for the same mints | transactions aren't landing | stop; check the RPC and the reasons it printed |
 | more than a tenth `to retry` at `--priority 1000000` | the RPC or the network is dropping them | stop; change RPC or wait |
-| anything wrong in stage 1 (explorer, marketplace, JSON) | — | stop; roll the ten back |
+| anything wrong in stage 1 (explorer, marketplace, JSON) | — | stop; fix forward (see [Rollback](#rollback)); roll the ten back only if the domain itself fails |
 | `send-uris` exits 2 on the balance | the update authority is low on SOL | top it up, then plan and send again |
 
 ## Rollback
 
-Every mint a plan ever listed is in `$RUN/rollback-uris.json`, with the URI it had before its first update. To put some or all of them back:
+Every mint a plan ever listed is in `$RUN/rollback-uris.json`, with the URI it had when a plan first listed it. While nothing else writes the collection's metadata (see [Per collection](#per-collection)), that is the URI its first update overwrote. A mint refused as changed since the plan, then planned again, keeps its first URI: the record is the collection as it was before the run. Each `sent` entry in `$RUN/sent.jsonl` also keeps, as `before`, the account the sender read just before signing that update. To put some or all of them back:
 
 ```sh
 cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback [--mints <file with a JSON array of mints>] [--owner <wallet>]

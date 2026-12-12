@@ -16,7 +16,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::solana::{decode_address, encode_address, find_program_address};
-use crate::util::{http_client, network_error, sleep_ms, try_pool};
+use crate::util::{
+    fail, http_client, is_https_or_local, network_error, on_this_machine, sleep_ms, try_pool,
+};
 
 pub const TOKEN_METADATA: &str = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
 pub const SPL_TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -51,11 +53,17 @@ pub fn rpc_env(cluster: &str) -> &'static str {
     }
 }
 
+/// The RPC URL for a cluster: its variable in .env.local, else the public endpoint. A set one must
+/// be https, or a validator on this machine: plain http would send its API key in the clear.
 pub fn rpc_url(cluster: &str) -> String {
-    std::env::var(rpc_env(cluster))
-        .ok()
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| default_rpc(cluster).to_string())
+    let name = rpc_env(cluster);
+    match std::env::var(name).ok().filter(|url| !url.is_empty()) {
+        None => default_rpc(cluster).to_string(),
+        Some(url) if is_https_or_local(&url) => url,
+        Some(_) => fail(format!(
+            "{name} must be an https:// URL (plain http:// only to this machine)"
+        )),
+    }
 }
 
 /// Takes an RPC URL, and any API key in it, out of text before it is printed.
@@ -177,7 +185,8 @@ impl Rpc {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 return Err(RpcError {
-                    message: format!("{method}: {message}"),
+                    // The node's own words: they could quote the URL, API key and all.
+                    message: redact(&format!("{method}: {message}"), &self.url),
                     code: error.get("code").and_then(Value::as_i64),
                     retried: attempt > 1,
                 });
@@ -191,7 +200,8 @@ impl Rpc {
     }
 }
 
-/// What a retry-after header asks to wait, in milliseconds, if it names a time.
+/// What a retry-after header asks to wait, in milliseconds, if it names a time: at most
+/// MAX_RETRY_AFTER_MS, since a longer wait would stall the run, and a huge one is no Duration.
 fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<f64> {
     let seconds: f64 = headers
         .get("retry-after")?
@@ -200,8 +210,11 @@ fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<f64> {
         .trim()
         .parse()
         .ok()?;
-    (seconds.is_finite() && seconds != 0.0).then_some(seconds.max(0.0) * 1000.0)
+    (seconds.is_finite() && seconds != 0.0)
+        .then_some((seconds.max(0.0) * 1000.0).min(MAX_RETRY_AFTER_MS))
 }
+
+const MAX_RETRY_AFTER_MS: f64 = 60_000.0;
 
 /// The cluster an RPC serves: devnet, mainnet-beta, localnet, or a description of something else.
 pub async fn cluster_of(rpc: &Rpc, url: &str) -> Result<String> {
@@ -214,10 +227,7 @@ pub fn cluster_named(hash: &str, url: &str) -> String {
     if let Some((name, _)) = GENESIS.iter().find(|(_, genesis)| *genesis == hash) {
         return name.to_string();
     }
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string));
-    if matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+    if reqwest::Url::parse(url).is_ok_and(|url| on_this_machine(&url)) {
         return "localnet".to_string();
     }
     format!("an unknown cluster (genesis {hash})")
@@ -694,6 +704,14 @@ pub async fn read_nfts(rpc: &Rpc, mints: &[String], opts: ReadOptions) -> Result
         let value = result["value"]
             .as_array()
             .context("getMultipleAccounts: no value")?;
+        // One value per key, null for an account that does not exist: a short answer is no read.
+        if value.len() != keys.len() {
+            bail!(
+                "getMultipleAccounts: {} accounts for {} keys",
+                value.len(),
+                keys.len()
+            );
+        }
         for (j, mint) in slice.iter().enumerate() {
             let (mint_account, metadata_account) = (&value[2 * j], &value[2 * j + 1]);
             let metadata_bytes = account_data(metadata_account)?;
@@ -973,6 +991,46 @@ pub mod tests {
             retried.message,
             "sendTransaction: This transaction has already been processed"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_errors_never_quote_the_url_and_a_short_batch_is_an_error_not_a_panic() {
+        let server = serve(|request: hyper::Request<bytes::Bytes>| async move {
+            let call: Value = serde_json::from_slice(request.body()).unwrap();
+            let host = request.headers()["host"].to_str().unwrap().to_string();
+            let body = if call["method"] == "getMultipleAccounts" {
+                json!({ "jsonrpc": "2.0", "id": call["id"], "result": { "context": { "slot": 9 }, "value": [null] } })
+            } else {
+                let message = format!("no such key: http://{host}{}", request.uri());
+                json!({ "jsonrpc": "2.0", "id": call["id"], "error": { "code": -32600, "message": message } })
+            };
+            respond(200, body.to_string(), &[("content-type", "application/json")])
+        })
+        .await
+        .unwrap();
+        let rpc = Rpc::new(&format!("{}/?api-key=0000-not-a-real-key", server.url));
+        let refused = rpc.call("getSlot", json!([])).await.unwrap_err();
+        assert_eq!(refused.message, "getSlot: no such key: <rpc>");
+        let short = read_nfts(&rpc, &[PGG_MINT.to_string()], ReadOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            short.to_string(),
+            "getMultipleAccounts: 1 accounts for 2 keys"
+        );
+    }
+
+    #[test]
+    fn retry_after_waits_as_asked_but_never_past_a_minute() {
+        let wait = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("retry-after", value.parse().unwrap());
+            retry_after_ms(&headers)
+        };
+        assert_eq!(wait("2"), Some(2000.0));
+        assert_eq!(wait("1e300"), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(wait("0"), None);
+        assert_eq!(wait("Wed, 21 Oct 2026 07:28:00 GMT"), None);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use indexmap::IndexMap;
@@ -132,13 +132,18 @@ pub async fn run(_args: Args) -> Result<i32> {
                 json!([chunk, { "encoding": "base64", "commitment": "finalized" }]),
             )
             .await?;
-        accounts.extend(
-            result["value"]
-                .as_array()
-                .context("getMultipleAccounts: no value")?
-                .iter()
-                .cloned(),
-        );
+        let value = result["value"]
+            .as_array()
+            .context("getMultipleAccounts: no value")?;
+        // One value per key, or the accounts below would be matched to the wrong addresses.
+        if value.len() != chunk.len() {
+            bail!(
+                "getMultipleAccounts: {} accounts for {} keys",
+                value.len(),
+                chunk.len()
+            );
+        }
+        accounts.extend(value.iter().cloned());
     }
 
     remove_dir_all(&copies)?;
@@ -230,6 +235,11 @@ pub async fn run(_args: Args) -> Result<i32> {
     let ledger = dir.join("ledger");
     remove_dir_all(&ledger)?;
     let accounts_dir = copies.join("accounts");
+    // Set up before the validator starts, so nothing that can fail stands between its start and
+    // the code that stops it.
+    let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminations =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut validator = match tokio::process::Command::new("solana-test-validator")
         .arg("--reset")
         .arg("--quiet")
@@ -253,9 +263,6 @@ pub async fn run(_args: Args) -> Result<i32> {
     let pid = validator
         .id()
         .context("solana-test-validator has no process id")?;
-    let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminations =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -284,18 +291,23 @@ pub async fn run(_args: Args) -> Result<i32> {
     }
     let local = Rpc::new(LOCAL);
     let metadatas: Vec<&str> = record.iter().map(|c| c.metadata.as_str()).collect();
-    let result = local
+    let loaded = local
         .call(
             "getMultipleAccounts",
             json!([metadatas, { "encoding": "base64" }]),
         )
-        .await?;
-    if result["value"]
-        .as_array()
-        .is_none_or(|value| value.iter().any(Value::is_null))
-    {
+        .await;
+    // Every copy, one account per address asked for: otherwise stop the validator, whatever went
+    // wrong, so the next start finds the port free.
+    let all_there = loaded.as_ref().is_ok_and(|result| {
+        result["value"].as_array().is_some_and(|value| {
+            value.len() == metadatas.len() && !value.iter().any(Value::is_null)
+        })
+    });
+    if !all_there {
         signal_process(pid, libc::SIGINT);
         let _ = validator.wait().await;
+        loaded?;
         fail("the validator is up without some of the copies");
     }
     println!(

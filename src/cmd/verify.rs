@@ -4,14 +4,15 @@
 //!   cargo verify <slug> [--only images|json|collection] [--sample <n>] [--origin <url>] [--concurrency <n>]
 //!
 //! For every file the manifests list (or a random --sample of n per set), checks HTTP 200, the
-//! sha256, the content type, the cache lifetime of its kind and Access-Control-Allow-Origin: *.
-//! A file replaced within the last day can fail the sha256 check while the domain's CDN still
-//! holds the old copy: purge the assets project's CDN cache, or wait out the day.
+//! sha256, the content type, cache-control `public, max-age=<its kind's lifetime>` and
+//! Access-Control-Allow-Origin: *. Without --only it checks the whole collection, so the manifests
+//! must list both its images and its JSON. A file replaced within the last day can fail the sha256
+//! check while the domain's CDN still holds the old copy: purge the assets project's CDN cache, or
+//! wait out the day.
 
 use std::cell::{Cell, RefCell};
 
 use anyhow::Result;
-use regex::Regex;
 use reqwest::header::HeaderMap;
 
 use crate::store::{
@@ -86,6 +87,14 @@ pub async fn run(args: Args) -> Result<i32> {
             .into_iter()
             .filter(|(pathname, _)| in_set(&set, pathname))
             .collect();
+        // A full run stands for the collection: the runbook's preflight takes its exit 0 to mean
+        // the art and the JSON are both served, so neither may be missing from the manifests.
+        if args.only.is_empty() && kind != Kind::Collection && listed.is_empty() {
+            fail(format!(
+                "manifests/{} lists no files: a full verify needs {slug}'s images and JSON (--only checks fewer)",
+                set.manifest
+            ));
+        }
         entries.extend(
             sample(listed, size)
                 .into_iter()
@@ -175,17 +184,15 @@ async fn check(client: &reqwest::Client, origin: &str, entry: &Entry) -> Vec<Str
     }
     let content_type = header(&headers, "content-type").unwrap_or_default();
     if !content_type_of(&entry.set, &entry.pathname)
-        .is_some_and(|expected| content_type.starts_with(expected))
+        .is_some_and(|expected| media_type(&content_type).eq_ignore_ascii_case(expected))
     {
         why.push(format!("content-type {content_type}"));
     }
     let cache_control = header(&headers, "cache-control").unwrap_or_default();
-    let max_age = entry.set.max_age;
-    let lifetime =
-        Regex::new(&format!("(^|[ ,])max-age={max_age}($|[ ,])")).expect("a valid pattern");
-    if !lifetime.is_match(&cache_control) {
+    let expected = format!("public, max-age={}", entry.set.max_age);
+    if directives(&cache_control) != directives(&expected) {
         why.push(format!(
-            "cache-control \"{cache_control}\", expected max-age={max_age}"
+            "cache-control \"{cache_control}\", expected \"{expected}\""
         ));
     }
     let cors = header(&headers, "access-control-allow-origin");
@@ -206,4 +213,46 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
         .collect();
     (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// A content type without its parameters: "application/json" of "application/json; charset=utf-8".
+fn media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or_default().trim()
+}
+
+/// A cache-control value's directives, lowercase and sorted, so the same policy compares equal
+/// however it is written, and one with any other directive, such as no-store, does not.
+fn directives(cache_control: &str) -> Vec<String> {
+    let mut directives: Vec<String> = cache_control
+        .split(',')
+        .map(|directive| directive.trim().to_ascii_lowercase())
+        .filter(|directive| !directive.is_empty())
+        .collect();
+    directives.sort();
+    directives
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_content_type_must_be_the_media_type_itself() {
+        assert_eq!(
+            media_type("application/json; charset=utf-8"),
+            "application/json"
+        );
+        assert_eq!(media_type("image/png"), "image/png");
+        assert_ne!(media_type("application/jsonp"), "application/json");
+    }
+
+    #[test]
+    fn cache_control_must_hold_the_policy_and_nothing_that_undoes_it() {
+        let expected = directives("public, max-age=86400");
+        assert_eq!(directives("public, max-age=86400"), expected);
+        assert_eq!(directives("Max-Age=86400,public"), expected);
+        assert_ne!(directives("no-store, public, max-age=86400"), expected);
+        assert_ne!(directives("public, max-age=86400, max-age=0"), expected);
+        assert_ne!(directives("public, max-age=31536000"), expected);
+    }
 }

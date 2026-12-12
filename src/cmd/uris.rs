@@ -271,6 +271,15 @@ pub async fn run(args: Args) -> Result<i32> {
     );
 
     if !args.check {
+        // The rollback record before the plan: a send.json that exists always has its mints' old
+        // URIs saved, even if this stops between the two writes.
+        let mut recorded = String::new();
+        if !args.rollback {
+            let existing = read_json::<Vec<RollbackEntry>>(&rollback_file)?.unwrap_or_default();
+            let rollback = merge_rollback(&existing, &plan.to_send);
+            write_json(&rollback_file, &rollback)?;
+            recorded = format!(" and rollback-uris.json ({} mints)", rollback.len());
+        }
         let updates: Vec<_> = plan
             .to_send
             .iter()
@@ -286,13 +295,6 @@ pub async fn run(args: Args) -> Result<i32> {
             "updates": updates,
         });
         write_json(&out.join("send.json"), &send)?;
-        let mut recorded = String::new();
-        if !args.rollback {
-            let existing = read_json::<Vec<RollbackEntry>>(&rollback_file)?.unwrap_or_default();
-            let rollback = merge_rollback(&existing, &plan.to_send);
-            write_json(&rollback_file, &rollback)?;
-            recorded = format!(" and rollback-uris.json ({} mints)", rollback.len());
-        }
         let not_pending: Vec<_> = plan
             .planned
             .iter()

@@ -217,16 +217,44 @@ pub async fn run(args: Args) -> Result<i32> {
         )
     };
 
-    // Record every fixture, mint keypair included, before anything is sent.
+    // Record every fixture, mint keypair included, before anything is sent. Each stands in for a
+    // manifest mint no other fixture has, so there must be a free one for each fixture still
+    // without one, made now or recorded by an earlier run, before anything is minted.
     let records_file = dir.join("fixtures.json");
     let mut records: Vec<Fixture> = read_json(&records_file)?.unwrap_or_default();
     let used: HashSet<String> = records.iter().filter_map(|r| r.key.clone()).collect();
-    let mut free_keys = read_manifest(&set_of(MANIFEST, Kind::Json).manifest, &manifests_dir())?
+    let manifest = set_of(MANIFEST, Kind::Json).manifest;
+    let free: Vec<String> = read_manifest(&manifest, &manifests_dir())?
         .keys()
         .map(|pathname| basename(pathname, ".json"))
         .filter(|key| !used.contains(key))
-        .collect::<Vec<_>>()
-        .into_iter();
+        .collect();
+    let new = shapes
+        .iter()
+        .map(|shape| {
+            (1..=count)
+                .filter(|&n| !records.iter().any(|r| &r.shape == shape && r.n == n))
+                .count()
+        })
+        .sum::<usize>();
+    let keyless = records
+        .iter()
+        .filter(|r| shapes.contains(&r.shape) && r.key.is_none())
+        .count();
+    let needed = new + keyless;
+    if free.len() < needed {
+        fail(format!(
+            "manifests/{manifest} has {} mints no fixture stands in for, and {needed} fixtures need one",
+            free.len()
+        ));
+    }
+    let mut free_keys = free.into_iter();
+    for r in records
+        .iter_mut()
+        .filter(|r| shapes.contains(&r.shape) && r.key.is_none())
+    {
+        r.key = free_keys.next();
+    }
     for shape in &shapes {
         for n in 1..=count {
             if records.iter().any(|r| &r.shape == shape && r.n == n) {

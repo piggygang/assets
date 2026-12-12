@@ -68,16 +68,30 @@ Each NFT's metadata account names its JSON's URI, so moving a collection here me
 cargo uris <slug> --cluster mainnet-beta --authority <pubkey>             # plan
 cargo send-uris runs/mainnet-beta/<slug>/send.json --keypair <file>       # send: the operator, on mainnet
 cargo uris <slug> --cluster mainnet-beta --authority <pubkey> --check     # check
-cargo localnet                     # a local validator holding copies of mainnet NFTs
-bash scripts/install-metaboss.sh   # the pinned Metaboss, which mints the fixtures
-cargo fixtures --cluster devnet    # rehearsal NFTs shaped like each collection
-cargo rehearse --cluster devnet    # every check the runbook relies on
 ```
 
-- `cargo uris` reads every mint in `manifests/<slug>.json.sha256` and its metadata account from the chain, and never signs. It sorts each mint into done, pending, burned, blocked or missing, and writes `runs/<cluster>/<slug>/send.json` (the pending mints, at most `--limit`, each with its URI now and its new one), `rollback-uris.json` (each mint's URI from before its first update) and `plan.json`. `--owner <wallet>` keeps the mints a wallet holds, for the first small stage, and `--rollback` plans the way back from `rollback-uris.json`. `--check` writes nothing and exits 1 while a live mint is pending; a blocked or missing mint exits 3.
+- `cargo uris` reads every mint in `manifests/<slug>.json.sha256` and its metadata account from the chain, and never signs. It sorts each mint into done, pending, burned, blocked or missing, and writes `runs/<cluster>/<slug>/send.json` (the pending mints, at most `--limit`, each with its URI now and its new one), `rollback-uris.json` (each mint's URI when a plan first listed it) and `plan.json`. `--owner <wallet>` keeps the mints a wallet holds, for the first small stage, and `--rollback` plans the way back from `rollback-uris.json`. `--check` writes nothing and exits 1 while a live mint is pending; a blocked or missing mint exits 3.
 - `cargo send-uris` sends a plan, one UpdateMetadataAccountV2 transaction per mint, which copies every field of the account but the URI byte for byte. It reads each account again before it signs: a mint already done or burned is skipped, and one that changed since the plan is refused. After the update it reads each account back, and anything changed besides the URI stops the run (exit 4). Each transaction goes into `sent.jsonl` beside the plan. Ctrl-C lets the transactions in flight finish, and running the plan again sends only what is left. Metaboss isn't used for the update: its UpdateV1 needs a master edition, and no Piggy Girl Gang mint has one.
 - RPC URLs come from `MAINNET_RPC_URL` and `DEVNET_RPC_URL` in `.env.local`, else the public endpoints. `--cluster localnet` uses the validator `cargo localnet` starts, which costs no devnet SOL. That validator holds copies of real mainnet NFTs, with the update authority swapped for a local key. It is the only way to rehearse Piggy Girl Gang's accounts, since nothing mints that shape any more.
 - A mainnet run's `rollback-uris.json` is committed with the run. Everything else under `runs/` and `.tools/` stays out of git.
+
+### Rehearsing
+
+The rehearsal mints NFTs shaped like each collection, the fixtures, and runs every check the runbook relies on against them. It needs the Solana CLI from Agave's installer (`solana`, `solana-keygen`, `solana-test-validator` and `spl-token`) and the pinned Metaboss, which mints the fixtures:
+
+```sh
+bash scripts/install-metaboss.sh   # builds the pinned Metaboss into .tools/bin/metaboss
+```
+
+On localnet the validator runs in the foreground, so use two terminals:
+
+```sh
+cargo localnet                       # terminal 1: a local validator holding copies of mainnet NFTs
+cargo fixtures --cluster localnet    # terminal 2: the fixtures
+cargo rehearse --cluster localnet    # terminal 2: every check the runbook relies on
+```
+
+On devnet, skip `cargo localnet` and run the same two commands with `--cluster devnet`. The fixtures' update authority, `.tools/devnet/keys/update-authority-keypair.json`, pays for them, about 0.02 SOL a fixture. If it holds too little, `cargo fixtures` says how much it needs and stops: send it devnet SOL and run it again. Devnet has no copies of mainnet NFTs, so the checks on Piggy Girl Gang's real accounts run only on localnet.
 
 ## Old Piggy Girl Gang paths
 

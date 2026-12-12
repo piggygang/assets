@@ -577,6 +577,33 @@ fn not_a_plan(arg: &str) -> ! {
     fail(format!("{arg}: not a send.json from cargo uris"))
 }
 
+/// The journal's text, empty when there is none yet. An append that broke off (a crash, a full
+/// disk) leaves the last line unfinished, and its entry never took effect: a sent line is written
+/// before its transaction is sent, and a transaction whose outcome line broke off is still open,
+/// so the next run settles it again. That line is cut from the file, so the next entry starts a
+/// line of its own; an unreadable line anywhere else is still an error.
+fn read_journal(file: &Path) -> Result<String> {
+    let shown = display_path(file);
+    let mut bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err).with_context(|| format!("reading {shown}")),
+    };
+    if bytes.last().is_some_and(|&byte| byte != b'\n') {
+        let whole = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |i| i + 1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .and_then(|journal| journal.set_len(whole as u64))
+            .with_context(|| format!("writing {shown}"))?;
+        bytes.truncate(whole);
+    }
+    String::from_utf8(bytes).with_context(|| format!("{shown}: not UTF-8"))
+}
+
 impl Sender {
     /// Reads, sends and checks one chunk of mints (indexes into `updates`); returns what became
     /// of them.
@@ -626,9 +653,7 @@ impl Sender {
         let stopped = || stopping.load(Ordering::SeqCst);
         let (go_ref, sent_ref) = (&go, &sent);
         try_pool_until(go.len(), SEND_CONCURRENCY, stopped, |k| async move {
-            self.paced().await;
-            if !stopped() {
-                let s = self.send(go_ref, k).await?;
+            if let Some(s) = self.send(go_ref, k, stopped).await? {
                 sent_ref.borrow_mut().push(s);
             }
             Ok(())
@@ -715,9 +740,15 @@ impl Sender {
         })
     }
 
-    /// Signs and sends one update, journaled first with the account's bytes as read. A node that
-    /// refuses it at the first attempt means it was not sent.
-    async fn send(&self, go: &[Item], k: usize) -> Result<Sent> {
+    /// Signs and sends one update, journaled first with the account's bytes as read; None when the
+    /// run stopped while it waited its turn. A node that refuses it at the first attempt means it
+    /// was not sent.
+    async fn send(
+        &self,
+        go: &[Item],
+        k: usize,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Sent>> {
         let item = &go[k];
         let (blockhash, last_valid_block_height) = self.latest_blockhash().await?;
         let instruction = Instruction {
@@ -739,6 +770,12 @@ impl Sender {
         let mut instructions = self.budget.clone();
         instructions.push(instruction);
         let signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
+        // The pace holds here, right before the send, so a slow blockhash read cannot bunch
+        // sends up past --rate.
+        self.paced().await;
+        if stopped() {
+            return Ok(None);
+        }
         let signature = signed.signature;
         self.journal(json!({
             "event": "sent",
@@ -763,12 +800,12 @@ impl Sender {
             // may or may not be out: settle() finds out.
             Err(_) => {}
         }
-        Ok(Sent {
+        Ok(Some(Sent {
             item: k,
             signature,
             last_valid_block_height,
             rejected,
-        })
+        }))
     }
 
     /// Waits until each transaction (signature, last valid block height) has landed (confirmed),
@@ -874,11 +911,7 @@ impl Sender {
     /// The journal's transactions without an outcome: sent by a run that was killed or crashed.
     fn open_transactions(&self) -> Result<Vec<OpenTransaction>> {
         let shown = display_path(&self.journal_file);
-        let text = match std::fs::read_to_string(&self.journal_file) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err).with_context(|| format!("reading {shown}")),
-        };
+        let text = read_journal(&self.journal_file)?;
         let mut open: IndexMap<String, Value> = IndexMap::new();
         for line in text.split('\n').filter(|line| !line.is_empty()) {
             let entry: Value = serde_json::from_str(line)
@@ -979,6 +1012,21 @@ mod tests {
             retry: 1,
         };
         assert_eq!(counts.describe(), "3 sent, 2 updated, 1 burned, 1 to retry");
+    }
+
+    #[test]
+    fn a_journal_line_that_broke_off_is_cut_and_one_in_the_middle_is_not() {
+        let file = std::env::temp_dir().join(format!("sent-{}.jsonl", fastrand::u64(..)));
+        assert_eq!(read_journal(&file).unwrap(), "");
+        let whole = "{\"event\":\"sent\",\"signature\":\"A\"}\n";
+        std::fs::write(&file, format!("{whole}{{\"event\":\"land")).unwrap();
+        assert_eq!(read_journal(&file).unwrap(), whole);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), whole);
+        std::fs::write(&file, "{\"event\":\"se").unwrap();
+        assert_eq!(read_journal(&file).unwrap(), "");
+        std::fs::write(&file, format!("{{\"ev\n{whole}")).unwrap();
+        assert_eq!(read_journal(&file).unwrap(), format!("{{\"ev\n{whole}"));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

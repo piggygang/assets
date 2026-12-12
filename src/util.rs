@@ -355,8 +355,8 @@ pub async fn new_keypair(file: &Path) -> Result<String> {
 pub struct RunOptions<'a> {
     /// Added to the environment the command inherits.
     pub env: &'a [(&'a str, &'a str)],
-    /// Sends the command `signal` after this long.
-    pub interrupt_after: Option<Duration>,
+    /// Sends the command `signal` once this returns true; it is asked every 100 ms.
+    pub interrupt_when: Option<&'a dyn Fn() -> bool>,
     pub signal: i32,
 }
 
@@ -364,7 +364,7 @@ impl Default for RunOptions<'_> {
     fn default() -> Self {
         RunOptions {
             env: &[],
-            interrupt_after: None,
+            interrupt_when: None,
             signal: libc::SIGINT,
         }
     }
@@ -391,7 +391,7 @@ impl RunResult {
 }
 
 /// Runs a command and collects what it prints, stdout and stderr together in the order it printed
-/// them. `interrupt_after` sends it `signal` (SIGINT, what Ctrl-C sends, unless told otherwise).
+/// them. `interrupt_when` sends it `signal` (SIGINT, what Ctrl-C sends, unless told otherwise).
 pub async fn run(
     command: impl AsRef<OsStr>,
     args: &[impl AsRef<OsStr>],
@@ -417,14 +417,18 @@ pub async fn run(
         let mut out = Vec::new();
         reader.read_to_end(&mut out).map(|_| out)
     });
-    let status = match opts.interrupt_after {
-        Some(after) => tokio::select! {
-            status = child.wait() => status?,
-            () = tokio::time::sleep(after) => {
-                if let Some(pid) = child.id() {
-                    signal_process(pid, opts.signal);
+    let status = match opts.interrupt_when {
+        Some(ready) => loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if ready() {
+                        if let Some(pid) = child.id() {
+                            signal_process(pid, opts.signal);
+                        }
+                        break child.wait().await?;
+                    }
                 }
-                child.wait().await?
             }
         },
         None => child.wait().await?,
@@ -471,13 +475,28 @@ pub fn stop_on_ctrl_c(message: &'static str) -> Arc<AtomicBool> {
 }
 
 /// The HTTP client every tool uses. Like Node's fetch, it waits 10 s for a connection and 300 s
-/// for a response that has stalled.
+/// for a response that has stalled. It sends no Referer: a redirect would carry the URL it came
+/// from, API key and all, to the next host.
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(300))
+        .referer(false)
         .build()
         .expect("an HTTP client")
+}
+
+/// Whether `url` is on this machine (127.0.0.1, localhost or [::1]).
+pub fn on_this_machine(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Whether a secret sent to `url`, a token or an API key in the URL itself, stays off the network
+/// in the clear: an https URL, or plain http to this machine (a local validator, a test server).
+pub fn is_https_or_local(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https" || (url.scheme() == "http" && on_this_machine(&url))
+    })
 }
 
 /// What went wrong with a request, without its URL, which may carry an API key: the innermost
@@ -642,8 +661,10 @@ mod tests {
             (result.code, result.out.as_str()),
             (Some(0), "out\nerr\na\nb")
         );
+        let started = std::time::Instant::now();
+        let soon = || started.elapsed() >= Duration::from_millis(200);
         let opts = RunOptions {
-            interrupt_after: Some(Duration::from_millis(200)),
+            interrupt_when: Some(&soon),
             signal: libc::SIGKILL,
             ..RunOptions::default()
         };
@@ -652,5 +673,21 @@ mod tests {
             (killed.code, killed.signal.as_deref()),
             (None, Some("SIGKILL"))
         );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn is_https_or_local_lets_a_secret_go_only_where_it_is_not_sent_in_the_clear() {
+        assert!(is_https_or_local(
+            "https://mainnet.helius-rpc.com/?api-key=0000"
+        ));
+        assert!(is_https_or_local("http://127.0.0.1:8899"));
+        assert!(is_https_or_local("http://localhost:3000/api/blob"));
+        assert!(is_https_or_local("http://[::1]:8899"));
+        assert!(!is_https_or_local(
+            "http://mainnet.helius-rpc.com/?api-key=0000"
+        ));
+        assert!(!is_https_or_local("http://10.0.0.5:8899"));
+        assert!(!is_https_or_local("not a url"));
     }
 }

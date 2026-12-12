@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -155,6 +155,7 @@ impl SendRun {
 const UPDATED: usize = 0;
 const BURNED: usize = 2;
 const REFUSED: usize = 3;
+const SENT: usize = 5;
 
 /// A transaction's fee and compute, and whether it is a URI update, and of which account.
 #[derive(Clone)]
@@ -162,7 +163,8 @@ struct Tx {
     update: bool,
     metadata: Option<String>,
     fee: u64,
-    used: u64,
+    /// None when the node didn't report computeUnitsConsumed, which it may leave out.
+    used: Option<u64>,
     limit: u64,
     signers: usize,
     slot: u64,
@@ -195,6 +197,15 @@ pub async fn run(args: Args) -> Result<i32> {
     if !metaboss_installed().await {
         fail(
             "the pinned Metaboss, which burns a fixture here, is not installed: bash scripts/install-metaboss.sh",
+        );
+    }
+    // Before anything is reset or deleted: the first burn needs it.
+    if !run_command("spl-token", &["--version"], RunOptions::default())
+        .await
+        .is_ok_and(|result| result.code == Some(0))
+    {
+        fail(
+            "spl-token, which burns a fixture here, is not installed: it comes with the Solana CLI",
         );
     }
     let dir = repo().join(".tools").join(&cluster);
@@ -379,11 +390,14 @@ impl Rehearsal {
         ];
         self.must_send(&self.write_send(&out(pgg), "change", &change)?)
             .await?;
+        let seen = self.journal_entries(pgg)?.len();
         let mark = self.slot_now().await?;
         let r = self
             .send(&send_file(pgg), &[], RunOptions::default())
             .await?;
         let sent = self.updates_since(mark).await?;
+        // What this run sent, failed or not: the chain shows only the updates that succeeded.
+        let submitted: Vec<Value> = self.journal_entries(pgg)?.into_iter().skip(seen).collect();
         self.check(
             r.code() == Some(3) && r.count(BURNED) == Some(1) && r.count(REFUSED) == Some(1) && r.count(UPDATED) == planned.checked_sub(2),
             "a send reports an NFT burned after the plan, refuses one whose URI changed since, updates the rest and exits 3",
@@ -393,11 +407,18 @@ impl Rehearsal {
             metadata_address(&v1_burned.mint)?,
             metadata_address(&changed.mint)?,
         ];
+        let skipped_mints = [v1_burned.mint.as_str(), changed.mint.as_str()];
         self.check(
             Some(sent.len()) == planned.checked_sub(2)
                 && !sent
                     .iter()
-                    .any(|(_, metadata)| metadata.as_ref().is_some_and(|m| skipped.contains(m))),
+                    .any(|(_, metadata)| metadata.as_ref().is_some_and(|m| skipped.contains(m)))
+                && !submitted.iter().any(|e| {
+                    e["event"] == "sent"
+                        && e["mint"]
+                            .as_str()
+                            .is_some_and(|m| skipped_mints.contains(&m))
+                }),
             "it sends no transaction for either, and one for each of the rest",
             &format!("{} transactions for {planned} planned", sent.len()),
         );
@@ -465,8 +486,15 @@ impl Rehearsal {
             .filter_map(|u| u["mint"].as_str().map(str::to_string))
             .collect();
         let mark = self.slot_now().await?;
+        // Ctrl-C once the run has journaled two more sends, so transactions are in flight however
+        // long it took to start; or after a minute without, which the check then fails.
+        let before = self.sent_in_journal(psg);
+        let started = Instant::now();
+        let two_out = || {
+            self.sent_in_journal(psg) >= before + 2 || started.elapsed() > Duration::from_secs(60)
+        };
         let interrupted = RunOptions {
-            interrupt_after: Some(Duration::from_millis(4_500)),
+            interrupt_when: Some(&two_out),
             ..RunOptions::default()
         };
         let r = self
@@ -486,8 +514,14 @@ impl Rehearsal {
                 code_text(r.code())
             ),
         );
+        // Killed the same way: once two more sends are journaled.
+        let before = self.sent_in_journal(psg);
+        let started = Instant::now();
+        let two_out = || {
+            self.sent_in_journal(psg) >= before + 2 || started.elapsed() > Duration::from_secs(60)
+        };
         let killed = RunOptions {
-            interrupt_after: Some(Duration::from_millis(3_500)),
+            interrupt_when: Some(&two_out),
             signal: libc::SIGKILL,
             ..RunOptions::default()
         };
@@ -546,19 +580,23 @@ impl Rehearsal {
             &format!("{dropped} of {total} dropped; {}", r.tally()),
         );
 
-        // Each collection's first plan again: nothing to send.
+        // Each collection's first plan again: nothing to send, by the sender's own count (a
+        // transaction that failed would not show on chain as an update).
         let mark = self.slot_now().await?;
         let mut codes = Vec::new();
+        let mut reported = Vec::new();
         for shape in SHAPES {
-            codes.push(
-                self.send(&first_send(shape), &[], RunOptions::default())
-                    .await?
-                    .code(),
-            );
+            let r = self
+                .send(&first_send(shape), &[], RunOptions::default())
+                .await?;
+            codes.push(r.code());
+            reported.push(r.count(SENT));
         }
         let sent = self.updates_since(mark).await?;
         self.check(
-            codes.iter().all(|&code| code == Some(0)) && sent.is_empty(),
+            codes.iter().all(|&code| code == Some(0))
+                && reported.iter().all(|&n| n == Some(0))
+                && sent.is_empty(),
             "sending each collection's first plan again sends no transaction",
             &format!(
                 "exit {}; {} sent",
@@ -567,7 +605,11 @@ impl Rehearsal {
                     .map(|&c| code_text(c))
                     .collect::<Vec<_>>()
                     .join(", "),
-                sent.len()
+                reported
+                    .iter()
+                    .map(|n| n.map_or("no tally".to_string(), |n| n.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         );
 
@@ -791,6 +833,15 @@ impl Rehearsal {
                 send: Value::Null,
             });
         }
+        // It prints its counts before it writes its files: 0 or 3 says it wrote them, anything else
+        // that the files are an earlier plan's.
+        if !matches!(result.code, Some(0 | 3)) {
+            fail(format!(
+                "cargo uris {shape} exited {}:\n{}",
+                code_text(result.code),
+                redact(&result.out, &self.url)
+            ));
+        }
         let plan = read_json(&out_dir.join("plan.json"))?.unwrap_or_default();
         let send = read_json(&out_dir.join("send.json"))?.unwrap_or_default();
         Ok(PlanRun {
@@ -878,14 +929,32 @@ impl Rehearsal {
         result
     }
 
+    /// A collection's journal, entry by entry (none before there is one).
+    fn journal_entries(&self, shape: &str) -> Result<Vec<Value>> {
+        let file = self.runs.join(shape).join("sent.jsonl");
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", file.display())),
+        };
+        text.split('\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
+
+    /// How many transactions a collection's journal says were sent: 0 before there is one, or
+    /// while a line is half written.
+    fn sent_in_journal(&self, shape: &str) -> usize {
+        self.journal_entries(shape).map_or(0, |entries| {
+            entries.iter().filter(|e| e["event"] == "sent").count()
+        })
+    }
+
     /// The transactions in a collection's journal that never got an outcome.
     fn open_in_journal(&self, shape: &str) -> Result<usize> {
-        let file = self.runs.join(shape).join("sent.jsonl");
-        let text = std::fs::read_to_string(&file)
-            .with_context(|| format!("reading {}", file.display()))?;
         let mut open: HashSet<String> = HashSet::new();
-        for line in text.split('\n').filter(|line| !line.is_empty()) {
-            let entry: Value = serde_json::from_str(line)?;
+        for entry in self.journal_entries(shape)? {
             let signature = entry["signature"].as_str().unwrap_or_default().to_string();
             if entry["event"] == "sent" {
                 open.insert(signature);
@@ -1037,7 +1106,7 @@ impl Rehearsal {
             update,
             metadata,
             fee: tx["meta"]["fee"].as_u64().unwrap_or(0),
-            used: tx["meta"]["computeUnitsConsumed"].as_u64().unwrap_or(0),
+            used: tx["meta"]["computeUnitsConsumed"].as_u64(),
             limit,
             signers: tx["transaction"]["signatures"]
                 .as_array()
@@ -1090,6 +1159,9 @@ impl Rehearsal {
             }
         }
         let range = |mut xs: Vec<u64>| {
+            if xs.is_empty() {
+                return "none reported".to_string();
+            }
             xs.sort_unstable();
             format!(
                 "{}–{}, median {}",
@@ -1122,18 +1194,28 @@ impl Rehearsal {
                 "  {group}: {} updates; fee {} lamports; compute used {}",
                 mine.len(),
                 range(mine.iter().map(|tx| tx.fee).collect()),
-                range(mine.iter().map(|tx| tx.used).collect())
+                range(mine.iter().filter_map(|tx| tx.used).collect())
             );
         }
         if updates.is_empty() {
             return Ok(());
         }
         let limit = updates.iter().map(|(tx, _)| tx.limit).max().unwrap_or(0);
-        let most = updates.iter().map(|(tx, _)| tx.used).max().unwrap_or(0);
+        let most = updates
+            .iter()
+            .filter_map(|(tx, _)| tx.used)
+            .max()
+            .unwrap_or(0);
+        // An update the node didn't measure fails the check: its headroom is unknown, not ample.
+        let unmeasured = updates.iter().filter(|(tx, _)| tx.used.is_none()).count();
+        let detail = match unmeasured {
+            0 => format!("{most} of {limit}"),
+            n => format!("{most} of {limit}; {n} without computeUnitsConsumed"),
+        };
         self.check(
-            most as f64 <= 0.9 * limit as f64,
+            unmeasured == 0 && most as f64 <= 0.9 * limit as f64,
             "every update used at most 90% of the compute units it asks for",
-            &format!("{most} of {limit}"),
+            &detail,
         );
         println!(
             "  fee per update for a limit of {limit} compute units, by priority (micro-lamports a unit):"

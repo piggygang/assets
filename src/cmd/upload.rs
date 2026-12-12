@@ -240,10 +240,12 @@ pub async fn run(args: Args) -> Result<i32> {
     let dirty: RefCell<BTreeSet<String>> = RefCell::default();
     let saved: RefCell<BTreeSet<String>> = RefCell::default();
     let last_save = Cell::new(Instant::now());
+    // A manifest stays dirty until it is written, so one that failed to save is tried again.
     let save = || -> Result<()> {
-        let names = std::mem::take(&mut *dirty.borrow_mut());
+        let names: Vec<String> = dirty.borrow().iter().cloned().collect();
         for name in names {
             write_manifest(&name, &manifests.borrow()[&name], &manifests_dir())?;
+            dirty.borrow_mut().remove(&name);
             saved.borrow_mut().insert(name);
         }
         last_save.set(Instant::now());
@@ -321,10 +323,13 @@ pub async fn run(args: Args) -> Result<i32> {
         },
     )
     .await;
+    // Every upload that landed goes into its manifest, even after a save failed part-way: the
+    // store holds those files now.
+    let saved_last = save();
     if let Some(err) = save_error.into_inner() {
         return Err(err);
     }
-    save()?;
+    saved_last?;
 
     let stopped = stopping.load(Ordering::SeqCst);
     let failures = failures.into_inner();

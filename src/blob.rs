@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::util::{http_client, network_error, sleep_ms};
+use crate::util::{fail, http_client, is_https_or_local, network_error, sleep_ms};
 
 const API_URL: &str = "https://vercel.com/api/blob";
 const API_VERSION: &str = "13";
@@ -27,6 +27,9 @@ pub enum BlobError {
     Unknown,
     /// No response, or a response that broke off.
     Network(String),
+    /// A request that could not be made, such as one to a malformed URL or with a token that is
+    /// no header value: trying again cannot help.
+    Request(String),
     /// Any other error from the API, as its message.
     Api(String),
     /// A response that is not what the call returns.
@@ -53,7 +56,9 @@ impl std::fmt::Display for BlobError {
                 f.write_str("Vercel Blob: Unknown error, please visit https://vercel.com/help.")
             }
             BlobError::Api(message) => write!(f, "Vercel Blob: {message}"),
-            BlobError::Network(message) | BlobError::Unexpected(message) => f.write_str(message),
+            BlobError::Network(message)
+            | BlobError::Request(message)
+            | BlobError::Unexpected(message) => f.write_str(message),
         }
     }
 }
@@ -131,11 +136,23 @@ pub struct Blob {
 }
 
 impl Blob {
+    /// A client for the Blob API, or for the endpoint VERCEL_BLOB_API_URL (or the SDK's other name
+    /// for it, NEXT_PUBLIC_VERCEL_BLOB_API_URL) names instead: https, or plain http only to this
+    /// machine, since every request carries the token.
     pub fn new(token: &str) -> Blob {
-        let api = std::env::var("VERCEL_BLOB_API_URL")
-            .ok()
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| API_URL.to_string());
+        let set = ["VERCEL_BLOB_API_URL", "NEXT_PUBLIC_VERCEL_BLOB_API_URL"]
+            .into_iter()
+            .find_map(|name| {
+                let url = std::env::var(name).ok().filter(|url| !url.is_empty())?;
+                Some((name, url))
+            });
+        let api = match set {
+            None => API_URL.to_string(),
+            Some((_, url)) if is_https_or_local(&url) => url,
+            Some((name, _)) => fail(format!(
+                "{name} must be an https:// URL (plain http:// only to this machine)"
+            )),
+        };
         Blob::at(&api, token)
     }
 
@@ -220,6 +237,12 @@ impl Blob {
                         return Err(error);
                     }
                     error
+                }
+                Err(err) if err.is_builder() => {
+                    return Err(BlobError::Request(format!(
+                        "the Blob API request could not be made: {}",
+                        network_error(err)
+                    )));
                 }
                 Err(err) => BlobError::Network(network_error(err)),
             };
@@ -498,6 +521,22 @@ mod tests {
         );
         assert!(unknown.is_transient());
         assert_eq!(*attempts.lock().unwrap(), ["0", "1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_made_fails_as_such_and_is_not_tried_again() {
+        let bad_url = quick("not a url").list("pig-mud/", None).await.unwrap_err();
+        assert!(
+            matches!(&bad_url, BlobError::Request(message) if message.starts_with("the Blob API request could not be made: "))
+        );
+        assert!(!bad_url.is_transient());
+        let bad_token = Blob {
+            retries: 2,
+            min_timeout_ms: 1.0,
+            ..Blob::at("http://127.0.0.1:9", "vercel_blob_rw_a_b\n")
+        };
+        let refused = bad_token.list("pig-mud/", None).await.unwrap_err();
+        assert!(matches!(refused, BlobError::Request(_)));
     }
 
     #[tokio::test]
