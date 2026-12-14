@@ -18,9 +18,11 @@
 //!
 //! Run it again after a send to see what is left. --check writes nothing and exits 1 while any
 //! live mint is pending. Any blocked or missing mint exits 3, because the runbook stops there.
-//! --rollback plans the way back instead: the mints in rollback-uris.json (narrowed by --mints or
-//! --owner) go from their manifest URI back to the recorded one, and one at any other URI is
-//! blocked. It writes send.json and plan.json and leaves the record as it is.
+//! --rollback plans the way back instead: the mints in rollback-uris.json (narrowed by --mints)
+//! go from their manifest URI back to the recorded one, and one at any other URI is blocked. It
+//! writes send.json and plan.json and leaves the record as it is. It refuses --owner: what a wallet
+//! holds can change between the plan, the send and the check, and a rollback must keep to the
+//! mints it set out to put back, from plan to check.
 //!
 //! The RPC comes from MAINNET_RPC_URL, DEVNET_RPC_URL or LOCALNET_RPC_URL in .env.local, else the
 //! public endpoint; the chain it answers for must be --cluster. --owner keeps the mints a wallet
@@ -83,6 +85,11 @@ pub async fn run(args: Args) -> Result<i32> {
             "--cluster {wanted}: expected one of {}",
             CLUSTERS.join(", ")
         ));
+    }
+    if args.rollback && args.owner.is_some() {
+        fail(
+            "--rollback takes --mints, not --owner: what a wallet holds can change between the plan, the send and the check, and a rollback must keep to the same mints throughout",
+        );
     }
     let limit = match args.limit.as_deref() {
         None => usize::MAX,

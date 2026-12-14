@@ -3,7 +3,7 @@
 //! mainnet-beta, and only the runbook's operator runs it there (docs/metadata-update-runbook.md).
 //!
 //!   cargo send-uris <send.json> --keypair <update authority keypair> [--priority <micro-lamports>]
-//!                   [--rate <per second>] [--retries <n>] [--yes]
+//!                   [--rate <per second>] [--retries <n>] [--release <mint>] [--yes]
 //!
 //! <send.json> is what `cargo uris` wrote: each mint with the URI it had when planned (from) and
 //! the URI it gets (to). Mints go 50 at a time. Each one's accounts are read again first and sorted
@@ -17,8 +17,9 @@
 //!
 //! --priority is the fee per compute unit in micro-lamports (default 0). Each transaction asks for
 //! COMPUTE_UNITS and pays 5,000 lamports plus priority × COMPUTE_UNITS / 10^6. --rate caps the
-//! transactions sent per second, retries of a send included (default 5). On mainnet-beta it asks
-//! before sending, unless --yes.
+//! transactions sent per second, retries of a send included (default 5). Each transaction gets
+//! its blockhash in its turn, right before it goes out, however long it waited for that turn. On
+//! mainnet-beta it asks before sending, unless --yes.
 //!
 //! Each transaction goes into sent.jsonl beside the plan before it is sent, with the account's
 //! bytes as read, synced to disk, and its outcome after: a landing only once the account has been
@@ -26,6 +27,11 @@
 //! 130. A run killed outright can leave some open in the journal; the next run waits for those to
 //! land or expire before it reads anything, so no mint is sent twice, and checks each one that
 //! landed as its run would have. Running a plan again sends only what is still at its old URI.
+//!
+//! A STOP stays in the journal: forward plans from that folder stop with exit 4 until the mint's
+//! rollback has landed and checked clean. A mint burned since can never get that rollback: once
+//! the operator knows why its update changed more than the URI, --release <mint> lets forward
+//! plans past it, after checking on chain that it is burned, and journals the release.
 //!
 //! Exit: 0 every mint is at its new URI, or burned; 1 some are not, after the last round; 2 nothing
 //! sent (arguments, cluster, key, balance, not confirmed); 3 some mints refused; 4 stopped because
@@ -54,11 +60,11 @@ use crate::solana::{
     set_compute_unit_price, sign_v0,
 };
 use crate::util::{
-    display_path, fail, now_iso, read_json, resolve, sleep_ms, sol, stop_on_ctrl_c, try_pool_until,
-    whole_number,
+    display_path, fail, now_iso, read_json, resolve, sleep_ms, sol, stop_on_ctrl_c, sync_folder_of,
+    try_pool_until, whole_number,
 };
 
-const USAGE: &str = "usage: cargo send-uris <send.json> --keypair <file> [--priority <micro-lamports>] [--rate <per second>] [--retries <n>] [--yes]";
+const USAGE: &str = "usage: cargo send-uris <send.json> --keypair <file> [--priority <micro-lamports>] [--rate <per second>] [--retries <n>] [--release <mint>] [--yes]";
 // UpdateMetadataAccountV2 used 30,749–34,119 units in the localnet rehearsal of 2026-12-05:
 // 30,749–32,550 on fixtures, 32,968–34,119 on copies of mainnet accounts of all three
 // collections (cargo rehearse prints the range, and fails above 90% of this).
@@ -69,9 +75,6 @@ const MAX_PRIORITY: i64 = 5_000_000;
 const CHUNK: usize = 50;
 const SEND_CONCURRENCY: usize = 4;
 const BLOCKHASH_AGE: Duration = Duration::from_secs(15);
-/// A transaction whose wait for its turn (a low --rate) leaves its blockhash older than this is
-/// signed again with a fresh one before it goes out, since a blockhash lasts about a minute.
-const SIGN_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -86,6 +89,9 @@ pub struct Args {
     rate: String,
     #[arg(long, default_value = "2")]
     retries: String,
+    /// A mint whose recorded STOP forward plans may go past: burned since, so no rollback can land.
+    #[arg(long, value_name = "mint")]
+    release: Vec<String>,
     #[arg(long)]
     yes: bool,
 }
@@ -267,10 +273,10 @@ struct Sender {
     url: String,
     keypair: Keypair,
     journal_file: PathBuf,
+    /// Whether this run has synced the journal's folder yet.
+    folder_synced: Cell<bool>,
     budget: Vec<Instruction>,
-    rate: f64,
-    started: Instant,
-    next_send: Cell<f64>,
+    pace: Pace,
     blockhash: RefCell<Option<(Instant, Pubkey, u64)>>,
 }
 
@@ -366,10 +372,9 @@ pub async fn run(args: Args) -> Result<i32> {
             .parent()
             .unwrap_or(Path::new("/"))
             .join("sent.jsonl"),
+        folder_synced: Cell::new(false),
         budget,
-        rate,
-        started: Instant::now(),
-        next_send: Cell::new(0.0),
+        pace: Pace::new(rate),
         blockhash: RefCell::new(None),
     };
 
@@ -439,9 +444,36 @@ pub async fn run(args: Args) -> Result<i32> {
     // A STOP an earlier run journaled holds every forward plan from this folder until that mint's
     // rollback has landed and checked clean: the run may have died between the journal and the
     // message. A rollback plan still goes out.
+    if rollback && !args.release.is_empty() {
+        fail("--release goes with a forward plan: a rollback plan is never held back");
+    }
     if !rollback {
         let shown = display_path(&sender.journal_file);
-        let recorded = recorded_problems(&read_journal(&sender.journal_file)?, &shown)?;
+        let mut recorded = recorded_problems(&read_journal(&sender.journal_file)?, &shown)?;
+        // A held mint burned since can never get the rollback that would clear it, so --release
+        // clears it instead, once the operator knows why its update changed more than the URI.
+        let mut release = args.release.clone();
+        release.sort_unstable();
+        release.dedup();
+        if let Some(mint) = release.iter().find(|mint| !recorded.contains_key(*mint)) {
+            fail(format!("--release {mint}: {shown} records no STOP for it"));
+        }
+        if !release.is_empty() {
+            let rows = read_nfts(&sender.rpc, &release, ReadOptions::default()).await?;
+            for (mint, row) in release.iter().zip(&rows) {
+                let verdict = classify(row, &sender.keypair.address, "", None);
+                if verdict.status != Status::Burned {
+                    fail(format!(
+                        "--release {mint}: it is not burned, so roll it back instead"
+                    ));
+                }
+            }
+            for mint in &release {
+                sender.journal(json!({ "event": "released", "mint": mint }))?;
+                recorded.shift_remove(mint);
+                println!("released the STOP recorded for {mint}, which has been burned since");
+            }
+        }
         if !recorded.is_empty() {
             for (mint, problems) in &recorded {
                 eprintln!(
@@ -450,7 +482,7 @@ pub async fn run(args: Args) -> Result<i32> {
                 );
             }
             eprintln!(
-                "Nothing was sent. Roll that mint back and find out why before going on. A forward plan here sends again once that rollback has landed and checked clean."
+                "Nothing was sent. Roll that mint back and find out why before going on. A forward plan here sends again once that rollback has landed and checked clean. A mint burned since can't be rolled back: once you know why, send with --release <mint>."
             );
             return Ok(4);
         }
@@ -603,7 +635,8 @@ fn not_a_plan(arg: &str) -> ! {
 }
 
 /// The mints whose latest landing in the journal `text` changed more than the URI, each with what
-/// changed. A later landing of the same mint that checked clean, such as its rollback, clears it.
+/// changed. A later landing of the same mint that checked clean, such as its rollback, clears it,
+/// as does a later release (--release, for a mint burned since).
 fn recorded_problems(text: &str, shown: &str) -> Result<IndexMap<String, Vec<String>>> {
     let mut mint_of: IndexMap<String, String> = IndexMap::new();
     let mut recorded: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -631,6 +664,11 @@ fn recorded_problems(text: &str, shown: &str) -> Result<IndexMap<String, Vec<Str
                     recorded.shift_remove(mint);
                 } else {
                     recorded.insert(mint.clone(), problems);
+                }
+            }
+            Some("released") => {
+                if let Some(mint) = entry["mint"].as_str() {
+                    recorded.shift_remove(mint);
                 }
             }
             _ => {}
@@ -802,9 +840,9 @@ impl Sender {
         })
     }
 
-    /// Signs and sends one update, journaled first with the account's bytes as read; None when the
-    /// run stopped while it waited its turn. A node that refuses it at the first attempt means it
-    /// was not sent.
+    /// Signs and sends one update in its turn (Pace), journaled first with the account's bytes as
+    /// read; None when the run stopped before it went out. A node that refuses it at the first
+    /// attempt means it was not sent.
     async fn send(
         &self,
         go: &[Item],
@@ -812,7 +850,6 @@ impl Sender {
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Sent>> {
         let item = &go[k];
-        let (blockhash, mut last_valid_block_height, read_at) = self.latest_blockhash().await?;
         let instruction = Instruction {
             program: decode_address(TOKEN_METADATA)?,
             accounts: vec![
@@ -831,20 +868,19 @@ impl Sender {
         };
         let mut instructions = self.budget.clone();
         instructions.push(instruction);
-        let mut signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
-        // The pace holds here, right before the send, so a slow blockhash read cannot bunch
-        // sends up past --rate.
-        self.paced().await;
+        // Everything from the blockhash to the journal happens in the turn, so the transaction
+        // goes out with a blockhash at most BLOCKHASH_AGE old however long it waited for the turn,
+        // and a slow read holds the turns after it back rather than bunching them up.
+        let turn = self.pace.turn(&stopped).await;
         if stopped() {
             return Ok(None);
         }
-        // A wait that long (a low --rate) would send a transaction that can only expire: sign it
-        // again with a fresh blockhash.
-        if read_at.elapsed() > SIGN_AGAIN_AFTER {
-            let (blockhash, height, _) = self.latest_blockhash().await?;
-            signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
-            last_valid_block_height = height;
+        let (blockhash, last_valid_block_height) = self.latest_blockhash().await?;
+        // Ctrl-C may have come during the read.
+        if stopped() {
+            return Ok(None);
         }
+        let signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
         let signature = signed.signature;
         self.journal(json!({
             "event": "sent",
@@ -855,11 +891,12 @@ impl Sender {
             "before": BASE64.encode(&item.bytes),
         }))?;
         let params = json!([BASE64.encode(&signed.wire), { "encoding": "base64", "preflightCommitment": "confirmed" }]);
+        turn.sent();
         let mut rejected = None;
-        // A retry of the send waits its turn too, so no retry goes out past --rate.
+        // A retry of the send takes a turn of its own, so no retry goes out past --rate either.
         match self
             .rpc
-            .call_with("sendTransaction", params, || self.paced())
+            .call_with("sendTransaction", params, || self.pace.go())
             .await
         {
             Ok(_) => {}
@@ -1022,7 +1059,8 @@ impl Sender {
 
     /// Appends an entry to the journal, stamped with the time. A `sent` entry is on disk before
     /// this returns, since its transaction goes out next: after a crash of the machine, not only of
-    /// this process, the next run must still find it, to wait for it and check what it changed.
+    /// this process, the next run must still find it, to wait for it and check what it changed. The
+    /// first one of a run also syncs the folder, where a journal this run created has its entry.
     fn journal(&self, entry: Value) -> Result<()> {
         let durable = entry["event"] == "sent";
         let mut line = Map::new();
@@ -1041,17 +1079,22 @@ impl Sender {
         if durable {
             file.sync_data()
                 .with_context(|| format!("writing {}", display_path(&self.journal_file)))?;
+            if !self.folder_synced.get() {
+                sync_folder_of(&self.journal_file)
+                    .with_context(|| format!("writing {}", display_path(&self.journal_file)))?;
+                self.folder_synced.set(true);
+            }
         }
         Ok(())
     }
 
-    /// A recent blockhash, its last valid block height and when it was read. One read serves
-    /// every transaction for BLOCKHASH_AGE.
-    async fn latest_blockhash(&self) -> Result<(Pubkey, u64, Instant)> {
+    /// A recent blockhash and its last valid block height. One read serves every transaction for
+    /// BLOCKHASH_AGE.
+    async fn latest_blockhash(&self) -> Result<(Pubkey, u64)> {
         if let Some((at, hash, height)) = *self.blockhash.borrow()
             && at.elapsed() <= BLOCKHASH_AGE
         {
-            return Ok((hash, height, at));
+            return Ok((hash, height));
         }
         let result = self
             .rpc
@@ -1065,19 +1108,62 @@ impl Sender {
         let height = result["value"]["lastValidBlockHeight"]
             .as_u64()
             .context("getLatestBlockhash: no lastValidBlockHeight")?;
-        let at = Instant::now();
-        *self.blockhash.borrow_mut() = Some((at, hash, height));
-        Ok((hash, height, at))
+        *self.blockhash.borrow_mut() = Some((Instant::now(), hash, height));
+        Ok((hash, height))
+    }
+}
+
+/// The pace of sends, --rate a second at most. One transaction at a time has the turn, first come
+/// first served; a turn starts no sooner than 1/rate after the last transaction went out, and ends
+/// as its own transaction goes out. What happens in a turn before that, such as reading a
+/// blockhash, holds the turns after it back however long it takes, rather than bunching them up.
+struct Pace {
+    gap: Duration,
+    turn: tokio::sync::Mutex<()>,
+    last: Cell<Option<tokio::time::Instant>>,
+}
+
+/// The turn to send. Dropped without `sent()`, as when the run stopped, it counts no send.
+struct Turn<'a> {
+    last: &'a Cell<Option<tokio::time::Instant>>,
+    _held: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Pace {
+    fn new(rate: f64) -> Pace {
+        Pace {
+            gap: Duration::from_secs_f64(1.0 / rate),
+            turn: tokio::sync::Mutex::new(()),
+            last: Cell::new(None),
+        }
     }
 
-    /// Waits for this transaction's turn, so no more than --rate go out a second.
-    async fn paced(&self) {
-        let now = self.started.elapsed().as_secs_f64() * 1000.0;
-        let at = self.next_send.get().max(now);
-        self.next_send.set(at + 1000.0 / self.rate);
-        if at > now {
-            sleep_ms(at - now).await;
+    /// Waits for the turns taken before this one, then until 1/rate after the last transaction
+    /// went out; not for that gap once the run has stopped, since nothing goes out in the turn.
+    async fn turn(&self, stopped: impl Fn() -> bool) -> Turn<'_> {
+        let held = self.turn.lock().await;
+        if let Some(last) = self.last.get()
+            && !stopped()
+        {
+            tokio::time::sleep_until(last + self.gap).await;
         }
+        Turn {
+            last: &self.last,
+            _held: held,
+        }
+    }
+
+    /// Takes a turn and goes at once: a retry of a transaction already signed and journaled,
+    /// which goes out even after the run stopped.
+    async fn go(&self) {
+        self.turn(|| false).await.sent();
+    }
+}
+
+impl Turn<'_> {
+    /// Ends the turn as its transaction goes out.
+    fn sent(self) {
+        self.last.set(Some(tokio::time::Instant::now()));
     }
 }
 
@@ -1162,5 +1248,73 @@ mod tests {
         lines.push(r#"{"signature":"s4","event":"landed","slot":9}"#);
         assert_eq!(held(&lines), []);
         assert_eq!(held(&[]), []);
+    }
+
+    #[test]
+    fn a_release_clears_the_stop_recorded_for_that_mint_and_no_other() {
+        let journal = [
+            r#"{"event":"sent","mint":"A","signature":"s1","to":"https://new/A"}"#,
+            r#"{"event":"sent","mint":"B","signature":"s2","to":"https://new/B"}"#,
+            r#"{"signature":"s1","event":"landed","slot":5,"problems":["name: differ"]}"#,
+            r#"{"signature":"s2","event":"landed","slot":5,"problems":["symbol: differ"]}"#,
+            r#"{"event":"released","mint":"A"}"#,
+        ]
+        .join("\n");
+        let held: Vec<String> = recorded_problems(&journal, "sent.jsonl")
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(held, ["B"]);
+    }
+
+    /// A send as send() makes it: a turn, a read that takes `read` ms (the blockhash), then out.
+    async fn send_in_a_turn(pace: &Pace, read: u64, out: &RefCell<Vec<tokio::time::Instant>>) {
+        let turn = pace.turn(|| false).await;
+        tokio::time::sleep(Duration::from_millis(read)).await;
+        turn.sent();
+        out.borrow_mut().push(tokio::time::Instant::now());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_slow_blockhash_read_holds_the_next_sends_back_rather_than_bunching_them() {
+        // 4 a second. The first read takes 300 ms: paced before its read, as before, the second
+        // send would have gone out at 250 ms, 50 ms before the first.
+        let (pace, out) = (Pace::new(4.0), RefCell::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        tokio::join!(
+            send_in_a_turn(&pace, 300, &out),
+            send_in_a_turn(&pace, 0, &out),
+            send_in_a_turn(&pace, 0, &out),
+            send_in_a_turn(&pace, 0, &out),
+        );
+        let after: Vec<u128> = out
+            .borrow()
+            .iter()
+            .map(|at| (*at - start).as_millis())
+            .collect();
+        assert_eq!(after, [300, 550, 800, 1050]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_retry_takes_a_turn_and_a_turn_given_up_counts_no_send() {
+        let (pace, out) = (Pace::new(4.0), RefCell::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        // A send that stopped in its turn: the next turn need not wait for it.
+        drop(pace.turn(|| false).await);
+        send_in_a_turn(&pace, 0, &out).await;
+        // A retry waits its turn as a send does, and the send after it waits for the retry.
+        pace.go().await;
+        out.borrow_mut().push(tokio::time::Instant::now());
+        send_in_a_turn(&pace, 0, &out).await;
+        // Once the run has stopped, a turn starts without waiting the gap.
+        let stopped_turn = pace.turn(|| true).await;
+        out.borrow_mut().push(tokio::time::Instant::now());
+        drop(stopped_turn);
+        let after: Vec<u128> = out
+            .borrow()
+            .iter()
+            .map(|at| (*at - start).as_millis())
+            .collect();
+        assert_eq!(after, [0, 250, 500, 500]);
     }
 }

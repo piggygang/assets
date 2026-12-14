@@ -284,22 +284,40 @@ pub fn read_json<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
 }
 
 /// Writes a JSON file whole or not at all, laid out as JSON.stringify(value, null, 2) lays it out:
-/// a stopped run never leaves half a file.
+/// a stopped run, or a crash of the machine, never leaves half a file.
 pub fn write_json(file: &Path, value: &impl Serialize) -> Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     write_atomically(file, text.as_bytes())
 }
 
-/// Writes `file` through a .tmp file renamed into place.
+/// Writes `file` through a .tmp file renamed into place: the .tmp file is on disk before the
+/// rename, and the rename before this returns, so after a crash of the machine, not only of this
+/// process, `file` is the old one or the new one, whole.
 pub fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(".tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", file.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))
+    std::fs::File::create(&tmp)
+        .and_then(|mut out| {
+            std::io::Write::write_all(&mut out, bytes)?;
+            out.sync_all()
+        })
+        .with_context(|| format!("writing {}", file.display()))?;
+    std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))?;
+    sync_folder_of(file).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Syncs the folder `file` is in, so its entry there, for a file just created or renamed into
+/// place, is on disk: syncing the file itself does not do that.
+pub fn sync_folder_of(file: &Path) -> std::io::Result<()> {
+    let folder = file
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(folder)?.sync_all()
 }
 
 /// The 64 bytes of a Solana CLI keypair file, a JSON array: the secret key, then the public key.
@@ -742,5 +760,19 @@ mod tests {
         ));
         assert!(!is_https_or_local("http://10.0.0.5:8899"));
         assert!(!is_https_or_local("not a url"));
+    }
+
+    #[test]
+    fn write_atomically_replaces_a_file_whole_and_syncs_the_folder_it_is_in() {
+        let dir = std::env::temp_dir().join(format!("assets-util-{}", fastrand::u64(..)));
+        let file = dir.join("record.json");
+        write_atomically(&file, b"first").unwrap();
+        write_atomically(&file, b"second").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert!(!dir.join("record.json.tmp").exists());
+        // Folders can be synced here (F_FULLFSYNC on macOS), the working folder for a bare name.
+        sync_folder_of(&file).unwrap();
+        sync_folder_of(Path::new("bare-name.json")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

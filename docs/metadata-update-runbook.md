@@ -163,7 +163,7 @@ cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
 - **`--rate`.** Start at the default, 5. After a batch of 1,000 with fewer than 20 to retry, it may go to 10.
 - **`--retries`.** The default, 2 more rounds, is enough while transactions land.
 - **Not landing.** If a round prints more than a tenth of its mints `to retry`, send the next batch at `--priority 1000000`.
-- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice. It then checks each of those that landed byte for byte, as the killed run would have, and stops (exit 4) before sending anything if one changed more than the URI. A STOP stays in the journal: every forward plan from `$RUN` stops the same way until that mint's rollback has landed and checked clean, so a run killed before it could print STOP can't be resumed past it. A rollback plan still goes out.
+- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice. It then checks each of those that landed byte for byte, as the killed run would have, and stops (exit 4) before sending anything if one changed more than the URI. A STOP stays in the journal: every forward plan from `$RUN` stops the same way until that mint's rollback has landed and checked clean, so a run killed before it could print STOP can't be resumed past it. A rollback plan still goes out. If that mint has been burned since, no rollback can reach it: once you know why its update changed more than the URI, send the forward plan with `--release <mint>`. It checks on chain that the mint is burned, records the release in the journal and sends.
   - The first Ctrl-C stops sending and waits for the transactions in flight.
   - A second Ctrl-C quits at once.
 - **The journal.** Keep `$RUN/sent.jsonl` until the collection passes its check: it is how the next run knows what the last one left open.
@@ -210,11 +210,11 @@ Stop means: no more sends for this collection until the cause is understood. The
 | `cargo verify` fails | a file the URIs will point at isn't served as uploaded | fix the upload first |
 | the authority check exits 1 or 2 | who can sign has changed, or it could not be checked | stop |
 | `cargo uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; it prints up to ten of them with the reason. A plan without `--check` lists every one in `$RUN/plan.json`. After a `--check`, which writes nothing, plan again without it for the full list, and don't send that plan |
-| `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why. Forward plans from that `$RUN` stop with exit 4 until the rollback has landed |
+| `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why. Forward plans from that `$RUN` stop with exit 4 until the rollback has landed, or, for a mint burned since, until a send with `--release <mint>` |
 | `send-uris` exits 3 | mints refused, changed since the plan | plan again; if that exits 3, stop |
 | `send-uris` exits 1 twice for the same mints | transactions aren't landing | stop; check the RPC and the reasons it printed |
 | more than a tenth `to retry` at `--priority 1000000` | the RPC or the network is dropping them | stop; change RPC or wait |
-| anything wrong in stage 1 (explorer, marketplace, JSON) | — | stop; fix forward (see [Rollback](#rollback)); roll the ten back only if the domain itself fails |
+| anything wrong in stage 1 (explorer, marketplace, JSON) | — | stop; fix forward (see [Rollback](#rollback)); roll the ten back only if the domain itself fails, with a rollback without `--mints`: after stage 1 the record holds only those ten |
 | `send-uris` exits 2 on the balance | the update authority is low on SOL | top it up, then plan and send again |
 
 ## Rollback
@@ -222,12 +222,13 @@ Stop means: no more sends for this collection until the cause is understood. The
 Every mint a plan ever listed is in `$RUN/rollback-uris.json`, with the URI it had when a plan first listed it. While nothing else writes the collection's metadata (see [Per collection](#per-collection)), that is the URI its first update overwrote. A mint refused as changed since the plan, then planned again, keeps its first URI: the record is the collection as it was before the run. Each `sent` entry in `$RUN/sent.jsonl` also keeps, as `before`, the account the sender read just before signing that update. To put some or all of them back:
 
 ```sh
-cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback [--mints <file with a JSON array of mints>] [--owner <wallet>]
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback [--mints <file with a JSON array of mints>]
 cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
-cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback --check [the same --mints or --owner]   # exits 0: every live mint is back at its recorded URI
+cargo uris $SLUG --cluster mainnet-beta --authority $UA --rollback --check [the same --mints]   # exits 0: every live mint is back at its recorded URI
 ```
 
 - **What it plans.** A rollback plans only mints now at their manifest URI. One at any other URI is blocked, not overwritten.
+- **Which mints.** The whole record, or a fixed list with `--mints`. `--rollback` refuses `--owner`: what a wallet holds can change between the plan and the check, and the check would then pass without a mint that left the wallet.
 - **If the check exits 1,** plan and send the rollback again. An update that a killed run left in flight can land after the rollback was planned, and the plan left that mint out because it was still at its old URI.
 - **Files.** It rewrites `send.json` and `plan.json`, and leaves the record as it is.
 - **Cost.** It costs what the update did.
