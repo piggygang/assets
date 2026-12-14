@@ -478,12 +478,32 @@ pub fn stop_on_ctrl_c(message: &'static str) -> Arc<AtomicBool> {
 /// for a response that has stalled. It sends no Referer: a redirect would carry the URL it came
 /// from, API key and all, to the next host.
 pub fn http_client() -> reqwest::Client {
+    client_builder().build().expect("an HTTP client")
+}
+
+/// http_client() for requests that carry a secret, the Blob token or an RPC API key in the URL.
+/// It follows a redirect only where is_https_or_local() would send the secret itself: one to
+/// plain http off this machine could carry it in the clear.
+pub fn secret_client() -> reqwest::Client {
+    client_builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if is_https_or_local(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error("refused a redirect to plain http off this machine")
+            }
+        }))
+        .build()
+        .expect("an HTTP client")
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(300))
         .referer(false)
-        .build()
-        .expect("an HTTP client")
 }
 
 /// Whether `url` is on this machine (127.0.0.1, localhost or [::1]).
@@ -674,6 +694,39 @@ mod tests {
             (None, Some("SIGKILL"))
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn secret_client_follows_a_redirect_only_where_the_secret_would_not_go_in_the_clear() {
+        let landing = serve(|_| async { respond(200, "here", &[]) })
+            .await
+            .unwrap();
+        let to_local = format!("{}/ok", landing.url);
+        let redirects = serve(move |request: Request<Bytes>| {
+            let to = match request.uri().path() {
+                "/local" => to_local.clone(),
+                _ => "http://example.invalid/?api-key=0000".to_string(),
+            };
+            async move { respond(302, "", &[("location", to.as_str())]) }
+        })
+        .await
+        .unwrap();
+        let client = secret_client();
+        let followed = client
+            .get(format!("{}/local", redirects.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(followed.text().await.unwrap(), "here");
+        let refused = client
+            .get(format!("{}/away", redirects.url))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            network_error(refused),
+            "refused a redirect to plain http off this machine"
+        );
     }
 
     #[test]

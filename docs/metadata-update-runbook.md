@@ -65,7 +65,7 @@ Each batch also takes about a minute to plan. A chunk with an expired transactio
 
 ## Before the first collection
 
-- **Gates.** PIG-204 is done: the devnet rehearsal has passed, with its row filled in under [Results](#results), and this runbook has been reviewed. Don't start the first collection before both hold. The devnet rehearsal is still pending.
+- **Gates.** Before the first collection, the devnet rehearsal must pass, with its row filled in under [Results](#results), and this runbook must be reviewed (PIG-204). The devnet rehearsal is still pending.
 - **The collection's files.**
   - The JSON and images are uploaded, and `cargo verify <slug>` passes in full, without `--sample`.
   - The JSON must sit at `<slug>/json/<mint>.json`. The planner reads each manifest key as a mint address, so a key that isn't one shows up as missing.
@@ -74,7 +74,7 @@ Each batch also takes about a minute to plan. A chunk with an expired transactio
   - Use the update authority's keypair file: the JSON array of 64 bytes that `solana-keygen` writes. `send-uris` cannot sign with a hardware wallet.
   - Keep the file outside the repo, `chmod 600`.
   - `send-uris` refuses any key that isn't the plan's authority.
-- **SOL.** The update authority pays the fees. It should hold 1 SOL, which covers every collection at 1,000,000 with every retry. `send-uris` refuses to start a run that the balance might not cover, with 20% to spare.
+- **SOL.** The update authority pays the fees. It should hold 1 SOL: at 1,000,000, one landing for every mint of all three collections costs 0.7126 SOL. A retry costs nothing unless its transaction lands: one that expires, or that the RPC refuses before it lands, pays no fee. Only a transaction that lands and fails on chain is paid for and then sent again. `send-uris` refuses to start a run unless the balance covers one landing for each of its mints, plus 20%.
 - **Two people.**
   - The operator runs the commands and holds the key.
   - The checker reads each plan before it is sent, and checks stage 1 on an explorer, the marketplaces and the indexer.
@@ -163,7 +163,7 @@ cargo send-uris $RUN/send.json --keypair $KEY --priority 200000
 - **`--rate`.** Start at the default, 5. After a batch of 1,000 with fewer than 20 to retry, it may go to 10.
 - **`--retries`.** The default, 2 more rounds, is enough while transactions land.
 - **Not landing.** If a round prints more than a tenth of its mints `to retry`, send the next batch at `--priority 1000000`.
-- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice. It then checks each of those that landed byte for byte, as the killed run would have, and stops (exit 4) before sending anything if one changed more than the URI.
+- **Resuming.** After Ctrl-C (exit 130), a crash, a lost terminal or exit 1, plan again and send again. A run that was killed first waits out what it left open (`waiting for N transactions an earlier run left open`), so nothing is sent twice. It then checks each of those that landed byte for byte, as the killed run would have, and stops (exit 4) before sending anything if one changed more than the URI. A STOP stays in the journal: every forward plan from `$RUN` stops the same way until that mint's rollback has landed and checked clean, so a run killed before it could print STOP can't be resumed past it. A rollback plan still goes out.
   - The first Ctrl-C stops sending and waits for the transactions in flight.
   - A second Ctrl-C quits at once.
 - **The journal.** Keep `$RUN/sent.jsonl` until the collection passes its check: it is how the next run knows what the last one left open.
@@ -210,7 +210,7 @@ Stop means: no more sends for this collection until the cause is understood. The
 | `cargo verify` fails | a file the URIs will point at isn't served as uploaded | fix the upload first |
 | the authority check exits 1 or 2 | who can sign has changed, or it could not be checked | stop |
 | `cargo uris` exits 3 | a mint is blocked or missing. Blocked: another authority, immutable, programmable, or changed since the plan. Missing: not a mint | stop; it prints up to ten of them with the reason. A plan without `--check` lists every one in `$RUN/plan.json`. After a `--check`, which writes nothing, plan again without it for the full list, and don't send that plan |
-| `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why |
+| `send-uris` exits 4 (`STOP`) | an update changed more than the URI | stop every collection; roll that mint back; find out why. Forward plans from that `$RUN` stop with exit 4 until the rollback has landed |
 | `send-uris` exits 3 | mints refused, changed since the plan | plan again; if that exits 3, stop |
 | `send-uris` exits 1 twice for the same mints | transactions aren't landing | stop; check the RPC and the reasons it printed |
 | more than a tenth `to retry` at `--priority 1000000` | the RPC or the network is dropping them | stop; change RPC or wait |

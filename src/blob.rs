@@ -10,10 +10,22 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::util::{fail, http_client, is_https_or_local, network_error, sleep_ms};
+use crate::util::{fail, network_error, secret_client, sleep_ms};
 
 const API_URL: &str = "https://vercel.com/api/blob";
 const API_VERSION: &str = "13";
+
+/// The Blob API's endpoint: API_URL, or the one a variable (name, URL) sets instead, which must be
+/// https, since every request carries the read-write token.
+fn api_url(set: Option<(&str, String)>) -> Result<String, String> {
+    match set {
+        None => Ok(API_URL.to_string()),
+        Some((_, url)) if reqwest::Url::parse(&url).is_ok_and(|url| url.scheme() == "https") => {
+            Ok(url)
+        }
+        Some((name, _)) => Err(format!("{name} must be an https:// URL")),
+    }
+}
 
 /// Why a Blob call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,8 +149,8 @@ pub struct Blob {
 
 impl Blob {
     /// A client for the Blob API, or for the endpoint VERCEL_BLOB_API_URL (or the SDK's other name
-    /// for it, NEXT_PUBLIC_VERCEL_BLOB_API_URL) names instead: https, or plain http only to this
-    /// machine, since every request carries the token.
+    /// for it, NEXT_PUBLIC_VERCEL_BLOB_API_URL) names instead, which must be https, since every
+    /// request carries the token. Only tests point a client at plain http, through Blob::at.
     pub fn new(token: &str) -> Blob {
         let set = ["VERCEL_BLOB_API_URL", "NEXT_PUBLIC_VERCEL_BLOB_API_URL"]
             .into_iter()
@@ -146,19 +158,12 @@ impl Blob {
                 let url = std::env::var(name).ok().filter(|url| !url.is_empty())?;
                 Some((name, url))
             });
-        let api = match set {
-            None => API_URL.to_string(),
-            Some((_, url)) if is_https_or_local(&url) => url,
-            Some((name, _)) => fail(format!(
-                "{name} must be an https:// URL (plain http:// only to this machine)"
-            )),
-        };
-        Blob::at(&api, token)
+        Blob::at(&api_url(set).unwrap_or_else(|err| fail(err)), token)
     }
 
     fn at(api: &str, token: &str) -> Blob {
         Blob {
-            client: http_client(),
+            client: secret_client(),
             api: api.to_string(),
             token: token.to_string(),
             // The SDK's reading of a read-write token, vercel_blob_rw_<store>_<secret>.
@@ -385,6 +390,27 @@ mod tests {
             retries: 2,
             min_timeout_ms: 1.0,
             ..Blob::at(api, TOKEN)
+        }
+    }
+
+    #[test]
+    fn a_blob_endpoint_set_in_the_environment_must_be_https_even_on_this_machine() {
+        assert_eq!(api_url(None).unwrap(), API_URL);
+        let set = |url: &str| api_url(Some(("VERCEL_BLOB_API_URL", url.to_string())));
+        assert_eq!(
+            set("https://blob.example.invalid/api").unwrap(),
+            "https://blob.example.invalid/api"
+        );
+        for url in [
+            "http://127.0.0.1:3000/api/blob",
+            "http://localhost/api",
+            "http://blob.example.invalid/api",
+            "not a url",
+        ] {
+            assert_eq!(
+                set(url).unwrap_err(),
+                "VERCEL_BLOB_API_URL must be an https:// URL"
+            );
         }
     }
 

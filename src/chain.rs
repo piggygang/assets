@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::solana::{decode_address, encode_address, find_program_address};
 use crate::util::{
-    fail, http_client, is_https_or_local, network_error, on_this_machine, sleep_ms, try_pool,
+    fail, is_https_or_local, network_error, on_this_machine, secret_client, sleep_ms, try_pool,
 };
 
 pub const TOKEN_METADATA: &str = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
@@ -130,7 +130,7 @@ impl Rpc {
     pub fn new(url: &str) -> Rpc {
         Rpc {
             url: url.to_string(),
-            client: http_client(),
+            client: secret_client(),
             id: Cell::new(0),
         }
     }
@@ -138,12 +138,26 @@ impl Rpc {
     /// Calls `method`. A network failure, HTTP 429 or a 5xx is tried again, six attempts in all,
     /// after what retry-after asks or 1, 2, 4, 8, 16 s.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_with(method, params, || async {}).await
+    }
+
+    /// `call`, awaiting `before_retry` right before each attempt after the first: send-uris holds
+    /// a retried sendTransaction to --rate with it, as it holds the first attempt.
+    pub async fn call_with<F: Future<Output = ()>>(
+        &self,
+        method: &str,
+        params: Value,
+        before_retry: impl Fn() -> F,
+    ) -> Result<Value, RpcError> {
         let plain = |message: String| RpcError {
             message,
             code: None,
             retried: false,
         };
         for attempt in 1u32.. {
+            if attempt > 1 {
+                before_retry().await;
+            }
             let backoff = 500.0 * f64::from(2u32.pow(attempt));
             self.id.set(self.id.get() + 1);
             let body = json!({ "jsonrpc": "2.0", "id": self.id.get(), "method": method, "params": params });
@@ -991,6 +1005,41 @@ pub mod tests {
             retried.message,
             "sendTransaction: This transaction has already been processed"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_with_waits_before_each_retry_and_not_before_the_first_attempt() {
+        let answers =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                respond(503, "", &[("retry-after", "0.001")]),
+                respond(429, "", &[("retry-after", "0.001")]),
+                respond(
+                    200,
+                    r#"{"jsonrpc":"2.0","id":3,"result":"Sig"}"#,
+                    &[("content-type", "application/json")],
+                ),
+            ])));
+        let queue = answers.clone();
+        let server = serve(move |_| {
+            let answer = queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an answer for each request");
+            async move { answer }
+        })
+        .await
+        .unwrap();
+        let rpc = Rpc::new(&server.url);
+        let waits = Cell::new(0);
+        let result = rpc
+            .call_with("sendTransaction", json!([]), || {
+                waits.set(waits.get() + 1);
+                async {}
+            })
+            .await
+            .unwrap();
+        assert_eq!((result, waits.get()), (json!("Sig"), 2));
     }
 
     #[tokio::test(flavor = "current_thread")]

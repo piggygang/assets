@@ -53,8 +53,8 @@ use crate::chain::{
 };
 use crate::solana::COMPUTE_BUDGET;
 use crate::util::{
-    RunOptions, RunResult, Server, address_of_keypair, fail, http_client, read_json, repo, respond,
-    run as run_command, serve, to_fixed, write_json,
+    RunOptions, RunResult, Server, address_of_keypair, fail, read_json, repo, respond,
+    run as run_command, secret_client, serve, to_fixed, write_json,
 };
 
 const SHAPES: [&str; 3] = ["piggy-girl-gang", "piggy-sol-gang", "pig-mud"];
@@ -234,6 +234,14 @@ pub async fn run(args: Args) -> Result<i32> {
 
 fn key_file(dir: &Path, name: &str) -> PathBuf {
     dir.join("keys").join(format!("{name}-keypair.json"))
+}
+
+fn timed_out_text(timed_out: bool) -> &'static str {
+    if timed_out {
+        "; the RPC hadn't taken two transactions after a minute"
+    } else {
+        ""
+    }
 }
 
 fn code_text(code: Option<i32>) -> String {
@@ -486,51 +494,54 @@ impl Rehearsal {
             .filter_map(|u| u["mint"].as_str().map(str::to_string))
             .collect();
         let mark = self.slot_now().await?;
-        // Ctrl-C once the run has journaled two more sends, so transactions are in flight however
-        // long it took to start; or after a minute without, which the check then fails.
-        let before = self.sent_in_journal(psg);
-        let started = Instant::now();
-        let two_out = || {
-            self.sent_in_journal(psg) >= before + 2 || started.elapsed() > Duration::from_secs(60)
-        };
+        // Ctrl-C once the cluster's RPC has taken two of the run's transactions, through a proxy
+        // that drops none; or after a minute without, which fails the check.
+        let (proxy, _, passed) = dropping_proxy(self.url.clone(), |_| false).await?;
+        let env = [(rpc_env(cluster), proxy.url.as_str())];
+        let (started, timed_out) = (Instant::now(), Cell::new(false));
+        let two_out = || out_or_timed_out(&passed, 2, started, &timed_out);
         let interrupted = RunOptions {
+            env: &env,
             interrupt_when: Some(&two_out),
             ..RunOptions::default()
         };
         let r = self
             .send(&send_file(psg), &["--rate", "1"], interrupted)
             .await?;
+        drop(proxy);
         let after_stop = self.plan(psg, &["--check"], None).await?;
         let updated = rest.len().saturating_sub(after_stop.pending());
         self.check(
-            r.code() == Some(130)
+            !timed_out.get()
+                && r.code() == Some(130)
                 && updated > 0
                 && updated < rest.len()
                 && self.open_in_journal(psg)? == 0,
             "Ctrl-C part-way stops sending, sees the transactions in flight through and exits 130",
             &format!(
-                "{updated} of {} updated, exit {}",
+                "{updated} of {} updated, exit {}{}",
                 rest.len(),
-                code_text(r.code())
+                code_text(r.code()),
+                timed_out_text(timed_out.get())
             ),
         );
-        // Killed the same way: once two more sends are journaled.
-        let before = self.sent_in_journal(psg);
-        let started = Instant::now();
-        let two_out = || {
-            self.sent_in_journal(psg) >= before + 2 || started.elapsed() > Duration::from_secs(60)
-        };
+        // Killed the same way: once the RPC has taken two more.
+        let (proxy, _, passed) = dropping_proxy(self.url.clone(), |_| false).await?;
+        let env = [(rpc_env(cluster), proxy.url.as_str())];
+        let (started, timed_out) = (Instant::now(), Cell::new(false));
+        let two_out = || out_or_timed_out(&passed, 2, started, &timed_out);
         let killed = RunOptions {
+            env: &env,
             interrupt_when: Some(&two_out),
             signal: libc::SIGKILL,
-            ..RunOptions::default()
         };
         let r = self.send(&send_file(psg), &["--rate", "1"], killed).await?;
+        drop(proxy);
         let left_open = self.open_in_journal(psg)?;
         self.check(
-            r.run.signal.as_deref() == Some("SIGKILL") && left_open > 0,
+            !timed_out.get() && r.run.signal.as_deref() == Some("SIGKILL") && left_open > 0,
             "a run killed outright part-way leaves its transactions in flight open in the journal",
-            &format!("{left_open} open"),
+            &format!("{left_open} open{}", timed_out_text(timed_out.get())),
         );
         let r = self
             .send(&send_file(psg), &[], RunOptions::default())
@@ -556,7 +567,7 @@ impl Rehearsal {
         let p = self.plan(mud, &[], None).await?;
         std::fs::copy(send_file(mud), first_send(mud))?;
         let total = p.updates().len();
-        let (proxy, dropped) =
+        let (proxy, dropped, _) =
             dropping_proxy(self.url.clone(), move |n| n <= total && n % 3 == 2).await?;
         let env = [(rpc_env(cluster), proxy.url.as_str())];
         let r = self
@@ -943,14 +954,6 @@ impl Rehearsal {
             .collect()
     }
 
-    /// How many transactions a collection's journal says were sent: 0 before there is one, or
-    /// while a line is half written.
-    fn sent_in_journal(&self, shape: &str) -> usize {
-        self.journal_entries(shape).map_or(0, |entries| {
-            entries.iter().filter(|e| e["event"] == "sent").count()
-        })
-    }
-
     /// The transactions in a collection's journal that never got an outcome.
     fn open_in_journal(&self, shape: &str) -> Result<usize> {
         let mut open: HashSet<String> = HashSet::new();
@@ -1247,26 +1250,30 @@ fn journals(folder: &Path) -> Vec<PathBuf> {
 
 /// An RPC in front of `upstream` that drops the sendTransaction calls `drop(n)` picks (n counts
 /// them from 1), answering with the transaction's signature as if it had sent it. Returns the
-/// server and how many it dropped.
+/// server, how many it dropped, and how many it passed on that `upstream` took: transactions that
+/// are out.
 async fn dropping_proxy(
     upstream: String,
     drop: impl Fn(usize) -> bool + Send + Sync + 'static,
-) -> Result<(Server, Arc<AtomicUsize>)> {
+) -> Result<(Server, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
     let sends = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicUsize::new(0));
-    let (client, upstream, drop, count) = (
-        http_client(),
+    let passed = Arc::new(AtomicUsize::new(0));
+    let (client, upstream, drop, count, took) = (
+        secret_client(),
         Arc::new(upstream),
         Arc::new(drop),
         dropped.clone(),
+        passed.clone(),
     );
     let server = serve(move |request: hyper::Request<Bytes>| {
-        let (client, upstream, drop, sends, dropped) = (
+        let (client, upstream, drop, sends, dropped, passed) = (
             client.clone(),
             upstream.clone(),
             drop.clone(),
             sends.clone(),
             count.clone(),
+            took.clone(),
         );
         async move {
             let body = request.into_body();
@@ -1295,23 +1302,47 @@ async fn dropping_proxy(
             {
                 Ok(up) => {
                     let status = up.status().as_u16();
-                    respond(
-                        status,
-                        up.bytes().await.unwrap_or_default(),
-                        &[("content-type", "application/json")],
-                    )
+                    let answer = up.bytes().await.unwrap_or_default();
+                    if parsed["method"] == "sendTransaction"
+                        && status == 200
+                        && serde_json::from_slice::<Value>(&answer)
+                            .is_ok_and(|a| a["result"].is_string())
+                    {
+                        passed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    respond(status, answer, &[("content-type", "application/json")])
                 }
                 Err(_) => respond(502, Bytes::new(), &[]),
             }
         }
     })
     .await?;
-    Ok((server, dropped))
+    Ok((server, dropped, passed))
+}
+
+/// Whether to interrupt a send: once the RPC has taken `n` of its transactions, so they are in
+/// flight however long the run took to start; or after a minute without, which `timed_out`
+/// records, so the scenario's check fails.
+fn out_or_timed_out(
+    passed: &AtomicUsize,
+    n: usize,
+    started: Instant,
+    timed_out: &Cell<bool>,
+) -> bool {
+    if passed.load(Ordering::SeqCst) >= n {
+        return true;
+    }
+    if started.elapsed() > Duration::from_secs(60) {
+        timed_out.set(true);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::http_client;
 
     #[test]
     fn decoded_uri_reads_the_padded_uri_of_a_2021_metadata_account() {
@@ -1329,7 +1360,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let (proxy, dropped) = dropping_proxy(upstream.url.clone(), |n| n == 1)
+        let (proxy, dropped, passed) = dropping_proxy(upstream.url.clone(), |n| n == 1)
             .await
             .unwrap();
         let client = http_client();
@@ -1364,5 +1395,23 @@ mod tests {
         .unwrap();
         assert_eq!(answer["result"], "upstream");
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(passed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_interruption_waits_for_transactions_out_and_records_a_timeout() {
+        let (passed, timed_out) = (AtomicUsize::new(1), Cell::new(false));
+        assert!(!out_or_timed_out(&passed, 2, Instant::now(), &timed_out));
+        passed.store(2, Ordering::SeqCst);
+        assert!(out_or_timed_out(&passed, 2, Instant::now(), &timed_out));
+        assert!(!timed_out.get());
+        let long_ago = Instant::now() - Duration::from_secs(61);
+        assert!(out_or_timed_out(
+            &AtomicUsize::new(0),
+            2,
+            long_ago,
+            &timed_out
+        ));
+        assert!(timed_out.get());
     }
 }

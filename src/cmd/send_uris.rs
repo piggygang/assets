@@ -17,18 +17,20 @@
 //!
 //! --priority is the fee per compute unit in micro-lamports (default 0). Each transaction asks for
 //! COMPUTE_UNITS and pays 5,000 lamports plus priority × COMPUTE_UNITS / 10^6. --rate caps the
-//! transactions sent per second (default 5). On mainnet-beta it asks before sending, unless --yes.
+//! transactions sent per second, retries of a send included (default 5). On mainnet-beta it asks
+//! before sending, unless --yes.
 //!
 //! Each transaction goes into sent.jsonl beside the plan before it is sent, with the account's
-//! bytes as read, and its outcome after: a landing only once the account has been read back and
-//! checked. Ctrl-C stops sending, waits for the transactions in flight and exits 130. A run killed
-//! outright can leave some open in the journal; the next run waits for those to land or expire
-//! before it reads anything, so no mint is sent twice, and checks each one that landed as its run
-//! would have. Running a plan again sends only what is still at its old URI.
+//! bytes as read, synced to disk, and its outcome after: a landing only once the account has been
+//! read back and checked. Ctrl-C stops sending, waits for the transactions in flight and exits
+//! 130. A run killed outright can leave some open in the journal; the next run waits for those to
+//! land or expire before it reads anything, so no mint is sent twice, and checks each one that
+//! landed as its run would have. Running a plan again sends only what is still at its old URI.
 //!
 //! Exit: 0 every mint is at its new URI, or burned; 1 some are not, after the last round; 2 nothing
 //! sent (arguments, cluster, key, balance, not confirmed); 3 some mints refused; 4 stopped because
-//! an update changed more than the URI; 130 stopped by Ctrl-C.
+//! an update changed more than the URI, in this run or in an earlier one whose mint has not been
+//! rolled back since (a rollback plan still goes out); 130 stopped by Ctrl-C.
 
 use std::cell::{Cell, RefCell};
 use std::io::{ErrorKind, IsTerminal, Write};
@@ -67,6 +69,9 @@ const MAX_PRIORITY: i64 = 5_000_000;
 const CHUNK: usize = 50;
 const SEND_CONCURRENCY: usize = 4;
 const BLOCKHASH_AGE: Duration = Duration::from_secs(15);
+/// A transaction whose wait for its turn (a low --rate) leaves its blockhash older than this is
+/// signed again with a fresh one before it goes out, since a blockhash lasts about a minute.
+const SIGN_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -431,6 +436,26 @@ pub async fn run(args: Args) -> Result<i32> {
         }
     }
 
+    // A STOP an earlier run journaled holds every forward plan from this folder until that mint's
+    // rollback has landed and checked clean: the run may have died between the journal and the
+    // message. A rollback plan still goes out.
+    if !rollback {
+        let shown = display_path(&sender.journal_file);
+        let recorded = recorded_problems(&read_journal(&sender.journal_file)?, &shown)?;
+        if !recorded.is_empty() {
+            for (mint, problems) in &recorded {
+                eprintln!(
+                    "\nSTOP: an earlier run's update of {mint} changed more than its URI:\n  {}",
+                    problems.join("\n  ")
+                );
+            }
+            eprintln!(
+                "Nothing was sent. Roll that mint back and find out why before going on. A forward plan here sends again once that rollback has landed and checked clean."
+            );
+            return Ok(4);
+        }
+    }
+
     let most = (updates.len() as u64 * per_transaction) as f64;
     let address = sender.keypair.address.clone();
     println!(
@@ -575,6 +600,43 @@ pub async fn run(args: Args) -> Result<i32> {
 
 fn not_a_plan(arg: &str) -> ! {
     fail(format!("{arg}: not a send.json from cargo uris"))
+}
+
+/// The mints whose latest landing in the journal `text` changed more than the URI, each with what
+/// changed. A later landing of the same mint that checked clean, such as its rollback, clears it.
+fn recorded_problems(text: &str, shown: &str) -> Result<IndexMap<String, Vec<String>>> {
+    let mut mint_of: IndexMap<String, String> = IndexMap::new();
+    let mut recorded: IndexMap<String, Vec<String>> = IndexMap::new();
+    for line in text.split('\n').filter(|line| !line.is_empty()) {
+        let entry: Value = serde_json::from_str(line)
+            .with_context(|| format!("{shown}: a line that is not JSON"))?;
+        let signature = entry["signature"].as_str().unwrap_or_default();
+        match entry["event"].as_str() {
+            Some("sent") => {
+                if let Some(mint) = entry["mint"].as_str() {
+                    mint_of.insert(signature.to_string(), mint.to_string());
+                }
+            }
+            Some("landed") => {
+                let Some(mint) = mint_of.get(signature) else {
+                    continue;
+                };
+                let problems: Vec<String> = entry["problems"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect();
+                if problems.is_empty() {
+                    recorded.shift_remove(mint);
+                } else {
+                    recorded.insert(mint.clone(), problems);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(recorded)
 }
 
 /// The journal's text, empty when there is none yet. An append that broke off (a crash, a full
@@ -750,7 +812,7 @@ impl Sender {
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Sent>> {
         let item = &go[k];
-        let (blockhash, last_valid_block_height) = self.latest_blockhash().await?;
+        let (blockhash, mut last_valid_block_height, read_at) = self.latest_blockhash().await?;
         let instruction = Instruction {
             program: decode_address(TOKEN_METADATA)?,
             accounts: vec![
@@ -769,12 +831,19 @@ impl Sender {
         };
         let mut instructions = self.budget.clone();
         instructions.push(instruction);
-        let signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
+        let mut signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
         // The pace holds here, right before the send, so a slow blockhash read cannot bunch
         // sends up past --rate.
         self.paced().await;
         if stopped() {
             return Ok(None);
+        }
+        // A wait that long (a low --rate) would send a transaction that can only expire: sign it
+        // again with a fresh blockhash.
+        if read_at.elapsed() > SIGN_AGAIN_AFTER {
+            let (blockhash, height, _) = self.latest_blockhash().await?;
+            signed = sign_v0(&self.keypair, &instructions, &blockhash)?;
+            last_valid_block_height = height;
         }
         let signature = signed.signature;
         self.journal(json!({
@@ -787,7 +856,12 @@ impl Sender {
         }))?;
         let params = json!([BASE64.encode(&signed.wire), { "encoding": "base64", "preflightCommitment": "confirmed" }]);
         let mut rejected = None;
-        match self.rpc.call("sendTransaction", params).await {
+        // A retry of the send waits its turn too, so no retry goes out past --rate.
+        match self
+            .rpc
+            .call_with("sendTransaction", params, || self.paced())
+            .await
+        {
             Ok(_) => {}
             Err(err) if err.code.is_some() && !err.retried => {
                 let error = redact(&err.message, &self.url);
@@ -946,8 +1020,11 @@ impl Sender {
             .collect()
     }
 
-    /// Appends an entry to the journal, stamped with the time.
+    /// Appends an entry to the journal, stamped with the time. A `sent` entry is on disk before
+    /// this returns, since its transaction goes out next: after a crash of the machine, not only of
+    /// this process, the next run must still find it, to wait for it and check what it changed.
     fn journal(&self, entry: Value) -> Result<()> {
+        let durable = entry["event"] == "sent";
         let mut line = Map::new();
         line.insert("at".into(), json!(now_iso()));
         if let Value::Object(fields) = entry {
@@ -960,14 +1037,21 @@ impl Sender {
             .open(&self.journal_file)
             .with_context(|| format!("writing {}", display_path(&self.journal_file)))?;
         file.write_all(text.as_bytes())
-            .with_context(|| format!("writing {}", display_path(&self.journal_file)))
+            .with_context(|| format!("writing {}", display_path(&self.journal_file)))?;
+        if durable {
+            file.sync_data()
+                .with_context(|| format!("writing {}", display_path(&self.journal_file)))?;
+        }
+        Ok(())
     }
 
-    async fn latest_blockhash(&self) -> Result<(Pubkey, u64)> {
+    /// A recent blockhash, its last valid block height and when it was read. One read serves
+    /// every transaction for BLOCKHASH_AGE.
+    async fn latest_blockhash(&self) -> Result<(Pubkey, u64, Instant)> {
         if let Some((at, hash, height)) = *self.blockhash.borrow()
             && at.elapsed() <= BLOCKHASH_AGE
         {
-            return Ok((hash, height));
+            return Ok((hash, height, at));
         }
         let result = self
             .rpc
@@ -981,8 +1065,9 @@ impl Sender {
         let height = result["value"]["lastValidBlockHeight"]
             .as_u64()
             .context("getLatestBlockhash: no lastValidBlockHeight")?;
-        *self.blockhash.borrow_mut() = Some((Instant::now(), hash, height));
-        Ok((hash, height))
+        let at = Instant::now();
+        *self.blockhash.borrow_mut() = Some((at, hash, height));
+        Ok((hash, height, at))
     }
 
     /// Waits for this transaction's turn, so no more than --rate go out a second.
@@ -1048,5 +1133,34 @@ mod tests {
             Outcome::Expired.entry("Sig", &[]).to_string(),
             r#"{"signature":"Sig","event":"expired"}"#
         );
+    }
+
+    #[test]
+    fn a_landing_with_problems_holds_until_a_later_landing_of_that_mint_checks_clean() {
+        let journal = |lines: &[&str]| lines.join("\n") + "\n";
+        let mut lines = vec![
+            r#"{"event":"sent","mint":"A","signature":"s1","to":"https://new/A"}"#,
+            r#"{"event":"sent","mint":"B","signature":"s2","to":"https://new/B"}"#,
+            r#"{"signature":"s1","event":"landed","slot":5,"problems":["name: differ"]}"#,
+            r#"{"signature":"s2","event":"landed","slot":5}"#,
+        ];
+        let held = |lines: &[&str]| {
+            recorded_problems(&journal(lines), "sent.jsonl")
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let a = vec![("A".to_string(), vec!["name: differ".to_string()])];
+        assert_eq!(held(&lines), a);
+        // A rollback of A that expired, or one not yet settled, changes nothing.
+        lines.extend([
+            r#"{"event":"sent","mint":"A","signature":"s3","to":"https://old/A"}"#,
+            r#"{"signature":"s3","event":"expired"}"#,
+            r#"{"event":"sent","mint":"A","signature":"s4","to":"https://old/A"}"#,
+        ]);
+        assert_eq!(held(&lines), a);
+        lines.push(r#"{"signature":"s4","event":"landed","slot":9}"#);
+        assert_eq!(held(&lines), []);
+        assert_eq!(held(&[]), []);
     }
 }
