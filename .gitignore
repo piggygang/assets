@@ -14,3 +14,9 @@ id.json
 
 .DS_Store
 *.tmp
+
+# the pinned Metaboss builds (scripts/install-metaboss.sh)
+/.tools
+
+# metadata update runs: Metaboss snapshots, plans and cache files (docs/metadata-update-runbook.md)
+/runs
