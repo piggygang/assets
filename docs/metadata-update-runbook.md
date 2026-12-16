@@ -87,7 +87,7 @@ Send each file the plan wrote, with the version it's named after.
 - **0.49.0:**
   - `--rate-limit` is how many updates it starts per second (default 10). Each update makes several RPC requests, so 5 suits most paid plans. Lower it if the endpoint answers 429.
   - `--priority medium` pays 200,000 micro-lamports per compute unit, on a limit of 1.2 times the simulated units. That comes to about 8,700 lamports on top of the 5,000-lamport base fee.
-  - If updates fail because they expired or weren't confirmed, send again with `--priority high`, five times that.
+  - If updates fail because they expired or weren't confirmed, check first (step 4). Once the check exits 1, send again with `--priority high`, five times that.
   - `--retries 2` tries a failed mint twice more in the same run, then writes it with its error to `mb-cache-update-uri-all.json`.
 - **0.17.0:**
   - It has no rate, priority or retry options, and no cache file. It pays the 5,000-lamport base fee only.
@@ -170,10 +170,10 @@ pnpm uris check $D --after $D/after-rollback --rpc $RPC --rollback
 
 The exit status means what it does in step 4. Exit 0 for every stage means each mint has its old URI back and nothing else changed. A mint in more than one stage is sent back once; Metaboss skips it in the later stages.
 
-A rollback helps only while the old URIs still serve:
+A rollback helps only while the old URIs still serve, and the rollback check reads only the chain. So before you roll back, open a few of the old URIs from `rollback/` and the images they name:
 
 - Piggy Girl Gang's old URIs point at its old JSON and images in this repo's store. They stay as long as a rollback may be needed (README, "Old Piggy Girl Gang paths").
-- Piggy SOL Gang's and Pig Mud's old URIs are on hosts this repo doesn't control. Check that they still answer before you roll back.
+- Piggy SOL Gang's and Pig Mud's old URIs are on hosts this repo doesn't control.
 
 ## After the last stage
 
