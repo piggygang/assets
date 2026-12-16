@@ -69,4 +69,4 @@ pnpm uris check <plan dir> --after <dir> --rpc <url> [--rollback]
 
 ## Old Piggy Girl Gang paths
 
-The store still holds `piggy-girl-gang-images/<mint>.png` and `piggy-girl-gang-json/<mint>.json`, and the domain doesn't serve them. They stay until PIG-207 points the on-chain URIs at this domain and the indexer, Explorer and the raffles fixtures stop using them.
+The store still holds `piggy-girl-gang-images/<mint>.png` and `piggy-girl-gang-json/<mint>.json`, and the domain doesn't serve them. They stay until PIG-207 points the on-chain URIs at this domain, the indexer, Explorer and the raffles fixtures stop using them, and rolling PIG-207 back is no longer an option: a rollback points the NFTs at these paths again ([runbook](docs/metadata-update-runbook.md#rollback)).

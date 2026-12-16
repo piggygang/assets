@@ -13,8 +13,10 @@
 // can't be planned it writes nothing and exits 3.
 //
 // check reads --after, a decode of the plan's mints.json made after sending. It exits 0 when each
-// planned mint has its new URI (its old one with --rollback) and nothing else changed, 1 while some
-// don't have it yet, and 4 when a mint changed in any other way: stop the run.
+// planned mint has its new URI (its old one with --rollback) and nothing else changed, and 1 when it
+// read every mint and some don't have it yet. It exits 5 when --after lacks a live mint: decode
+// again before sending anything, since a resend would overwrite whatever that mint holds. It exits 4
+// when a mint changed in any other way: stop the run.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -124,7 +126,11 @@ async function check(dir) {
     console.log("STOP: a mint changed in a way the plan doesn't explain. Send nothing more (docs/metadata-update-runbook.md, Stop conditions).");
     process.exit(4);
   }
-  if (pending.length || unread.length) process.exit(1);
+  if (unread.length) {
+    console.log("Decode the missing mints again and check again before sending anything: a resend would overwrite whatever they hold.");
+    process.exit(5);
+  }
+  if (pending.length) process.exit(1);
   console.log(`every planned mint that is still live has its ${target} URI, and nothing else changed`);
 }
 

@@ -57,6 +57,7 @@ const snapshot = (mint, fields = {}) => ({
   programmable_config: null,
   ...fields,
 });
+const newUri = (mint) => `https://assets.piggygang.net/piggy-girl-gang/json/${mint}.json`;
 
 async function folder(files) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "uris-test-"));
@@ -82,7 +83,6 @@ test("plan writes a new-URIs file per Metaboss version, and check follows the up
   assert.match(stdout, /2 live, 1 burned \(1 with their metadata left open\)/);
   assert.match(stdout, /0 already at their new URI, 0 refused, 2 to update/);
 
-  const newUri = (mint) => `https://assets.piggygang.net/piggy-girl-gang/json/${mint}.json`;
   assert.deepEqual(await read(path.join(out, "metaboss-0.49.0.json")), [{ mint_account: A, new_uri: newUri(A) }]);
   assert.deepEqual(await read(path.join(out, "metaboss-0.17.0.json")), [{ mint_account: B, new_uri: newUri(B) }]);
   assert.deepEqual(await read(path.join(out, "rollback/metaboss-0.17.0.json")), [{ mint_account: B, new_uri: snapshot(B).uri }]);
@@ -92,6 +92,12 @@ test("plan writes a new-URIs file per Metaboss version, and check follows the up
   // A updated, B not yet: exit 1.
   const halfway = await folder({ [`${A}.json`]: snapshot(A, { token_standard: "NonFungible", uri: newUri(A) }), [`${B}.json`]: snapshot(B) });
   await assert.rejects(check(halfway), (err) => err.code === 1 && /1 at their new URI, 1 not yet/.test(err.stdout));
+  // B missing from the decode: what it holds is unknown, so check asks for a new decode, not a resend (exit 5).
+  const unread = await folder({ [`${A}.json`]: snapshot(A, { token_standard: "NonFungible" }) });
+  await assert.rejects(check(unread), (err) => err.code === 5 && /0 at their new URI, 1 not yet, 0 burned since the plan, 1 missing from --after/.test(err.stdout));
+  // A stop still outranks it.
+  const unreadAndChanged = await folder({ [`${A}.json`]: snapshot(A, { token_standard: "NonFungible", name: "other" }) });
+  await assert.rejects(check(unreadAndChanged), (err) => err.code === 4 && /STOP .*changed more than the URI: name/.test(err.stdout));
   // Both updated: exit 0. Rolling back is then what is pending.
   const updated = await folder({ [`${A}.json`]: snapshot(A, { token_standard: "NonFungible", uri: newUri(A) }), [`${B}.json`]: snapshot(B, { uri: newUri(B) }) });
   assert.match((await check(updated)).stdout, /2 at their new URI, 0 not yet/);
@@ -116,6 +122,15 @@ test("plan writes nothing when a live mint has no snapshot", async () => {
     (err) => err.code === 3 && new RegExp(`refused ${B}: live, but --before has no snapshot`).test(err.stdout),
   );
   await assert.rejects(fs.stat(out), { code: "ENOENT" });
+});
+
+test("plan finds nothing to send once every live mint has its new URI", async () => {
+  supplies.set(A, 1n).set(B, 0n);
+  const dir = await folder({ "mints.json": [A, B], [`before/${A}.json`]: snapshot(A, { uri: newUri(A) }) });
+  const { stdout } = await uris("plan", "piggy-girl-gang", "--mints", path.join(dir, "mints.json"), "--before", path.join(dir, "before"), "--rpc", rpc, "--out", path.join(dir, "plan"));
+  assert.match(stdout, /1 live, 1 burned \(0 with their metadata left open\)/);
+  assert.match(stdout, /1 already at their new URI, 0 refused, 0 to update/);
+  assert.match(stdout, /nothing to send: every live mint already has its new URI/);
 });
 
 test("plan --only and --limit narrow the plan to a stage", async () => {

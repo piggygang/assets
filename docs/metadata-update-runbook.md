@@ -101,7 +101,8 @@ pnpm uris check $R/stage-1 --after $R/stage-1/after-1 --rpc $RPC
 ```
 
 - **Exit 0:** every planned mint that is still live has its new URI, and nothing else changed.
-- **Exit 1:** some mints don't have it yet, or weren't decoded. Send the same files again, decode into a new folder (`after-2`) and check again.
+- **Exit 1:** the check read every mint, and some don't have their new URI yet. Send the same files again, decode into a new folder (`after-2`) and check again.
+- **Exit 5:** some live mints are missing from the decode, so the check can't tell what they hold. Decode again into a new folder and check again. Send nothing until a check reads every mint: a resend would overwrite whatever an unread mint holds, even a URI that should stop the run.
 - **Exit 4:** stop; see Stop conditions.
 
 A mint burned since the plan is reported as burned, not as missing.
@@ -116,9 +117,9 @@ Metaboss sends one transaction per mint and has no batch size, so the stages are
 
 ## Stopping and resuming
 
-- **Ctrl-C stops Metaboss at once**, because neither version handles it. Updates it already sent can still land until their blockhash expires, which takes up to about 90 seconds. Wait two minutes before you check or send again.
-- **To finish a stopped run, send the same new-URIs file again.** 0.49.0's cache file can't resume a stopped run. It empties the file when a run starts and writes it only when a run ends with failures, so a stopped run leaves it empty.
-- **Retry failures from the cache file.** When a 0.49.0 run ends with failures, its cache file lists them. To retry just those, run `--cache-file mb-cache-update-uri-all.json -u metaboss-0.49.0.json`; the new-URIs file supplies their URIs. Each run tries a mint at most 1 + `--retries` times and then ends, so a mint that can't be updated stays in the cache file and is never retried forever. Sending the whole file again works too.
+- **Ctrl-C stops Metaboss at once**, because neither version handles it. Updates it already sent can still land until their blockhash expires, which takes up to about 90 seconds. Wait two minutes, then check (step 4).
+- **To finish a stopped run, send the same new-URIs file again** once that check exits 1. 0.49.0's cache file can't resume a stopped run. It empties the file when a run starts and writes it only when a run ends with failures, so a stopped run leaves it empty.
+- **Retry failures from the cache file.** When a 0.49.0 run ends with failures, its cache file lists them. Once a check exits 1, you can retry just those with `--cache-file mb-cache-update-uri-all.json -u metaboss-0.49.0.json`; the new-URIs file supplies their URIs. Each run tries a mint at most 1 + `--retries` times and then ends, so a mint that can't be updated stays in the cache file and is never retried forever. Sending the whole file again works too.
 - **A mint burned after the plan:**
   - A Token Metadata burn (BurnV1, which marketplaces use) leaves a 1-byte metadata account, and an older burn closes it. Either way 0.49.0 fails the mint ("failed to decode metadata") and lists it in the cache file, and 0.17.0 logs the failure.
   - An SPL Token burn leaves the metadata account as it was, and both versions update it. That costs one fee and changes nothing anyone sees.
@@ -146,6 +147,7 @@ On mainnet, the 2026-08-29 UpdateMetadataAccountV2 on `127zbDtA…`'s metadata a
 Stop sending (Ctrl-C) and find the cause before anything else is sent when:
 
 - `uris check` exits 4: a mint changed more than its URI, or has a URI that is neither its old one nor its new one;
+- the whole-collection plan after the last stage finds a mint to update;
 - the plan's update authority isn't `7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV`, or it refuses mints you expected it to plan;
 - 0.49.0 fails a mint that isn't burned, above all with `IncorrectOwner`, which means a mint without a master edition went to the wrong version;
 - 0.17.0 prints `ERROR` for a live mint;
@@ -154,20 +156,35 @@ Stop sending (Ctrl-C) and find the cause before anything else is sent when:
 
 ## Rollback
 
-The plan's `rollback/` files hold each mint's URI from `before/`. Send them the same way, with the same version, from the same stage folder. Then decode into a new folder and check with `--rollback`:
+A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. For each one, send its rollback files the same way, with the same version, from its folder. Then decode into a new folder and check with `--rollback`:
 
 ```sh
-cd $R/all
+D=$R/stage-1   # then $R/stage-2 and $R/all
+cd $D
 RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2
 RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.17.0.json
 cd -
-$T/metaboss-0.49.0 decode mint -L $R/all/mints.json --full -o $R/all/after-rollback -r $RPC
-pnpm uris check $R/all --after $R/all/after-rollback --rpc $RPC --rollback
+$T/metaboss-0.49.0 decode mint -L $D/mints.json --full -o $D/after-rollback -r $RPC
+pnpm uris check $D --after $D/after-rollback --rpc $RPC --rollback
 ```
 
-Exit 0 means every mint has its old URI back and nothing else changed.
+The exit status means what it does in step 4. Exit 0 for every stage means each mint has its old URI back and nothing else changed. A mint in more than one stage is sent back once; Metaboss skips it in the later stages.
+
+A rollback helps only while the old URIs still serve:
+
+- Piggy Girl Gang's old URIs point at its old JSON and images in this repo's store. They stay as long as a rollback may be needed (README, "Old Piggy Girl Gang paths").
+- Piggy SOL Gang's and Pig Mud's old URIs are on hosts this repo doesn't control. Check that they still answer before you roll back.
 
 ## After the last stage
+
+Each stage's check covers only the mints that stage planned, and a mint that already had its new URI in `before/` is in none of them. So check the whole collection before the handoff: decode every mint again and plan from that decode.
+
+```sh
+$T/metaboss-0.49.0 decode mint -L $MINTS --full -o $R/final -r $RPC
+pnpm uris plan $S --mints $MINTS --before $R/final --rpc $RPC --out $R/final-plan
+```
+
+The plan must end with `nothing to send: every live mint already has its new URI`. If it refuses a live mint because it has no snapshot, decode again into a new folder and plan again. If it finds a mint to update, stop and find out why (Stop conditions). Then:
 
 - Ask Magic Eden and Tensor to refresh the collection's metadata, then spot-check a few items there and in Phantom.
 - In the indexer:
@@ -176,7 +193,7 @@ Exit 0 means every mint has its old URI back and nothing else changed.
   3. Run `indexer-admin backfill --slug <slug> --check-images`. The backfill fetches a document again when its URI changed.
 
   The indexer's README ("DAS backfill") gives both forms of these commands, local (`cargo run -p indexer-admin -- …`) and on Railway.
-- Attach the stage folders' check output to the collection's issue.
+- Attach the stage folders' check output and the final plan's output to the collection's issue.
 
 ## Rehearsal
 
