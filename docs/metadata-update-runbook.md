@@ -87,7 +87,7 @@ Send each file the plan wrote, with the version it's named after.
 - **0.49.0:**
   - `--rate-limit` is how many updates it starts per second (default 10). Each update makes several RPC requests, so 5 suits most paid plans. Lower it if the endpoint answers 429.
   - `--priority medium` pays 200,000 micro-lamports per compute unit, on a limit of 1.2 times the simulated units. That comes to about 8,700 lamports on top of the 5,000-lamport base fee.
-  - If updates fail because they expired or weren't confirmed, check first (step 4). Once the check exits 1, send again with `--priority high`, five times that.
+  - If updates fail because they expired or weren't confirmed, wait two minutes, then check (step 4). Once the check exits 1, send again with `--priority high`, five times that.
   - `--retries 2` tries a failed mint twice more in the same run, then writes it with its error to `mb-cache-update-uri-all.json`.
 - **0.17.0:**
   - It has no rate, priority or retry options, and no cache file. It pays the 5,000-lamport base fee only.
@@ -156,7 +156,7 @@ Stop sending (Ctrl-C) and find the cause before anything else is sent when:
 
 ## Rollback
 
-A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. For each one, send its rollback files the same way, with the same version, from its folder. Then decode into a new folder and check with `--rollback`:
+A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. Start at least two minutes after the last forward send, so that no update it sent can still land after the rollback. For each stage, send its rollback files the same way, with the same version, from its folder. Then decode into a new folder and check with `--rollback`:
 
 ```sh
 D=$R/stage-1   # then $R/stage-2 and $R/all
