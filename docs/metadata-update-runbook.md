@@ -74,18 +74,16 @@ Burned mints are reported and left out.
 
 ### 3. Send
 
-Send each file the plan wrote, with the version it's named after, one at a time. Start with 0.49.0's:
+Send each file the plan wrote, one at a time, with the version it's named after. Each command runs in its own subshell from the stage folder, where 0.49.0 keeps its cache file, so you can skip a version the plan wrote no file for. Start with 0.49.0's:
 
 ```sh
-cd $R/stage-1
-RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2
+(cd $R/stage-1 && RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2)
 ```
 
 Read what it printed before you send anything else, and stop if a stop condition holds (Stop conditions). Otherwise send 0.17.0's:
 
 ```sh
-RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u metaboss-0.17.0.json
-cd -
+(cd $R/stage-1 && RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u metaboss-0.17.0.json)
 ```
 
 - **Both versions:**
@@ -164,19 +162,22 @@ Stop sending (Ctrl-C) and find the cause before anything else is sent when:
 
 ## Rollback
 
-A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. Start only once the last forward run has settled (step 3), so that no update it sent can still land after the rollback. For each stage, send its rollback files as in step 3, from its folder. Start with 0.49.0's:
+A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. Start only once the last forward run has settled (step 3), so that no update it sent can still land after the rollback. For each stage, first set `D` to its folder:
 
 ```sh
 D=$R/stage-1   # then $R/stage-2 and $R/all
-cd $D
-RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2
+```
+
+Then send its rollback files as in step 3, from that folder. Start with 0.49.0's:
+
+```sh
+(cd $D && RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2)
 ```
 
 Read what it printed before you send anything else, and stop if a stop condition holds. Otherwise send 0.17.0's:
 
 ```sh
-RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.17.0.json
-cd -
+(cd $D && RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.17.0.json)
 ```
 
 Let the run settle (step 3), then decode into a new folder and check with `--rollback`:
