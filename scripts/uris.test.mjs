@@ -137,9 +137,31 @@ test("plan --only and --limit narrow the plan to a stage", async () => {
   supplies.set(A, 1n).set(B, 1n).set(C, 1n);
   const dir = await folder({ "mints.json": [A, B, C], "team.json": [B, C], [`before/${A}.json`]: snapshot(A), [`before/${B}.json`]: snapshot(B), [`before/${C}.json`]: snapshot(C) });
   const out = path.join(dir, "plan");
-  await uris("plan", "piggy-girl-gang", "--mints", path.join(dir, "mints.json"), "--only", path.join(dir, "team.json"), "--limit", "1", "--before", path.join(dir, "before"), "--rpc", rpc, "--out", out);
+  const { stdout } = await uris("plan", "piggy-girl-gang", "--mints", path.join(dir, "mints.json"), "--only", path.join(dir, "team.json"), "--limit", "1", "--before", path.join(dir, "before"), "--rpc", rpc, "--out", out);
+  assert.match(stdout, /0 refused, 2 to update\n {2}--limit 1: this stage plans the first 1 of them by address\n/);
+  assert.match(stdout, /metaboss-0\.17\.0\.json \(1\)/);
   assert.deepEqual(await read(path.join(out, "mints.json")), [[B, C].sort()[0]]);
   await assert.rejects(fs.stat(path.join(out, "metaboss-0.49.0.json")), { code: "ENOENT" });
+});
+
+test("plan writes a new stage folder whole, and never into one that exists", async () => {
+  supplies.set(A, 1n);
+  const dir = await folder({ "mints.json": [A], [`before/${A}.json`]: snapshot(A), "stage-1/after-1/x.json": {} });
+  const args = ["plan", "piggy-girl-gang", "--mints", path.join(dir, "mints.json"), "--before", path.join(dir, "before"), "--rpc", rpc];
+  // An existing stage folder keeps what a send left in it.
+  await assert.rejects(uris(...args, "--out", path.join(dir, "stage-1")), (err) => err.code === 2 && /stage-1 already exists/.test(err.stderr));
+  assert.deepEqual(await fs.readdir(path.join(dir, "stage-1")), ["after-1"]);
+  // A new one gets the whole set, and the folder it was written in is gone.
+  await uris(...args, "--out", path.join(dir, "stage-2"));
+  assert.deepEqual((await fs.readdir(path.join(dir, "stage-2"))).sort(), ["metaboss-0.17.0.json", "mints.json", "plan.json", "rollback"]);
+  assert.deepEqual(await fs.readdir(path.join(dir, "stage-2", "rollback")), ["metaboss-0.17.0.json"]);
+  // A plan that fails part way, here at plan.json, its last file, leaves no stage folder to send from.
+  const failLast = `import fs from "node:fs/promises";
+    const write = fs.writeFile;
+    fs.writeFile = (file, ...rest) => (String(file).endsWith("plan.json") ? Promise.reject(new Error("no space left")) : write(file, ...rest));`;
+  const failing = run(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(failLast)}`, path.join(REPO, "scripts/uris.mjs"), ...args, "--out", path.join(dir, "stage-3")]);
+  await assert.rejects(failing, /no space left/);
+  assert.deepEqual((await fs.readdir(dir)).sort(), ["before", "mints.json", "stage-1", "stage-2"]);
 });
 
 test("plan refuses a slug vercel.json does not serve, and a collection with no manifest", async () => {

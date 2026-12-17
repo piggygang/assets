@@ -10,7 +10,8 @@
 // mint list, and each mint's supply over --rpc. Under --out it writes a new-URIs file for each
 // Metaboss version with mints to send (metaboss-0.49.0.json, metaboss-0.17.0.json), the URIs they
 // replace under rollback/, mints.json to decode after sending, and plan.json for check. When a mint
-// can't be planned it writes nothing and exits 3.
+// can't be planned it writes nothing and exits 3. --out must not exist yet: the plan writes a
+// folder beside it and then gives that folder its name, so the stage folder appears whole or not at all.
 //
 // check reads --after, a decode of the plan's mints.json made after sending. It exits 0 when each
 // planned mint has its new URI (its old one with --rollback) and nothing else changed, and 1 when it
@@ -61,6 +62,8 @@ async function plan(slug) {
   for (const name of ["mints", "before", "out"]) if (!opts[name]) fail(`--${name} is required\n${USAGE}`);
   const limit = opts.limit === undefined ? Infinity : Number(opts.limit);
   if (limit !== Infinity && !(Number.isInteger(limit) && limit > 0)) fail("--limit: a whole number above 0");
+  // A stage folder also collects the decodes and Metaboss's cache file, so a plan never replaces one.
+  if (await fs.stat(opts.out).catch(() => null)) fail(`--out: ${opts.out} already exists; plan each stage into a new folder`);
   const { manifest: manifestName } = setsOf(slug).json;
   const manifest = await readManifest(manifestName);
   if (manifest.size === 0) fail(`manifests/${manifestName} lists nothing: upload ${slug}'s JSON first`);
@@ -91,22 +94,36 @@ async function plan(slug) {
   }
 
   const chosen = updates.sort((a, b) => compare(a.mint, b.mint)).slice(0, limit);
-  const out = opts.out;
-  await fs.mkdir(path.join(out, "rollback"), { recursive: true });
-  const written = [];
-  for (const version of VERSIONS) {
-    const forward = newUrisFile(chosen, version);
-    for (const file of [path.join(out, `${version}.json`), path.join(out, "rollback", `${version}.json`)]) await fs.rm(file, { force: true });
-    if (!forward.length) continue;
-    await writeJson(path.join(out, `${version}.json`), forward);
-    await writeJson(path.join(out, "rollback", `${version}.json`), newUrisFile(chosen, version, { rollback: true }));
-    written.push(`${version}.json (${forward.length})`);
-  }
-  await writeJson(path.join(out, "mints.json"), chosen.map((u) => u.mint));
-  await writeJson(path.join(out, "plan.json"), { slug, planned: new Date().toISOString(), updates: chosen });
+  if (chosen.length < updates.length) console.log(`  --limit ${limit}: this stage plans the first ${chosen.length} of them by address`);
+  const written = await writeStage(opts.out, slug, chosen);
   if (chosen.length) console.log(`  update authority: ${chosen[0].before.update_authority}`);
-  console.log(`wrote ${out}: ${[...written, "rollback/", "mints.json", "plan.json"].join(", ")}`);
+  console.log(`wrote ${opts.out}: ${[...written, "rollback/", "mints.json", "plan.json"].join(", ")}`);
   if (!chosen.length) console.log("nothing to send: every live mint already has its new URI");
+}
+
+/** Writes the stage folder whole or not at all: into a new folder beside it, which then takes its name. */
+async function writeStage(out, slug, chosen) {
+  const dest = path.resolve(out);
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = await fs.mkdtemp(path.join(path.dirname(dest), `.${path.basename(dest)}-`));
+  try {
+    await fs.mkdir(path.join(tmp, "rollback"));
+    const written = [];
+    for (const version of VERSIONS) {
+      const forward = newUrisFile(chosen, version);
+      if (!forward.length) continue;
+      await writeJson(path.join(tmp, `${version}.json`), forward);
+      await writeJson(path.join(tmp, "rollback", `${version}.json`), newUrisFile(chosen, version, { rollback: true }));
+      written.push(`${version}.json (${forward.length})`);
+    }
+    await writeJson(path.join(tmp, "mints.json"), chosen.map((u) => u.mint));
+    await writeJson(path.join(tmp, "plan.json"), { slug, planned: new Date().toISOString(), updates: chosen });
+    await fs.rename(tmp, dest);
+    return written;
+  } catch (err) {
+    await fs.rm(tmp, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 async function check(dir) {
@@ -159,7 +176,6 @@ async function readSnapshots(dir, mints, what) {
   return snapshots;
 }
 
-async function writeJson(file, value) {
-  await fs.writeFile(file + ".tmp", JSON.stringify(value, null, 2) + "\n");
-  await fs.rename(file + ".tmp", file);
+function writeJson(file, value) {
+  return fs.writeFile(file, JSON.stringify(value, null, 2) + "\n");
 }

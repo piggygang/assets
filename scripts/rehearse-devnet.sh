@@ -16,8 +16,9 @@
 #   - burns fixtures before planning: the plan must report them and leave them out;
 #   - burns two after planning: Metaboss must report the one whose metadata is gone and stop
 #     trying it, not retry it forever;
-#   - stops a run midway (Ctrl-C) with each Metaboss version, then finishes it by sending the same
-#     file again, and retries from Metaboss's cache file;
+#   - stops a run midway (Ctrl-C) with each Metaboss version, lets it settle by block height as the
+#     runbook says, then finishes it by sending the same file again, and retries from Metaboss's
+#     cache file;
 #   - sends each file once more: that must send nothing and cost nothing;
 #   - updates Pig Mud in the runbook's stages (--only, then --limit, then all);
 #   - rolls Piggy SOL Gang and Piggy Girl Gang back to their old URIs, then forward again.
@@ -26,7 +27,8 @@
 # results.txt there. It needs the Solana CLI with spl-token, jq, Node and the binaries from
 # scripts/install-metaboss.sh. The keys stay outside the repo, in ~/.config/solana/piggygang. A run
 # costs about 0.8 devnet SOL, paid by the update authority. DEVNET_RPC_URL replaces the public
-# devnet endpoint.
+# devnet endpoint. The run records only its scheme and host, in case the rest holds a key, but a
+# failing command can still print all of it to log.txt.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -39,7 +41,7 @@ UA_KEY=$KEYS/metadata-rehearsal-devnet.json
 CREATOR_KEY=$KEYS/metadata-rehearsal-creator-devnet.json         # Pigv3gFW…: Piggy SOL Gang and Piggy Girl Gang
 MUD_CREATOR_KEY=$KEYS/metadata-rehearsal-mud-creator-devnet.json # 5uJo36Tp…: Pig Mud
 COUNT=20
-SETTLE=90 # seconds for the transactions of a stopped run to land or expire (a blockhash lasts 60-90 s)
+SETTLE=200 # blocks a stopped run gets to land or expire, as in the runbook: a blockhash lasts 150
 RUN=$REPO/runs/devnet/$(date -u +%Y%m%dT%H%M%SZ)
 
 step() { printf '\n== %s\n' "$*"; }
@@ -50,6 +52,17 @@ balance() { solana balance "$UA" --url "$RPC" --lamports | cut -d' ' -f1; }
 uris() { node "$REPO/scripts/uris.mjs" "$@"; }
 symbol() { case $1 in psg) echo PSG ;; pgg) echo PGG ;; mud) echo PMUD ;; esac; }
 nth() { sed -n "$(($2 + 1))p" "$RUN/$1/fixtures.txt"; } # shape, n: that fixture's mint
+
+# The RPC endpoint without the parts that can hold a provider's key: its user, path and query.
+endpoint() {
+  local scheme='' rest=$RPC
+  if [[ $rest == *://* ]]; then
+    scheme=${rest%%://*}://
+    rest=${rest#*://}
+  fi
+  rest=${rest%%[/?#]*}
+  echo "$scheme${rest##*@}"
+}
 
 # Mints one fixture and has its creator sign it, then prints the mint. Piggy SOL Gang and Pig Mud
 # mints are NonFungible with a master edition, as `mint one` makes them. Piggy Girl Gang mints
@@ -153,9 +166,27 @@ send17() { # plan folder, new-URIs file in it
   (cd "$1" && exec env RUST_LOG=error RAYON_NUM_THREADS=2 "$MB17" update uri-all -k "$UA_KEY" -r "$RPC" -u "$2")
 }
 
+# Waits as the runbook says once a run ends or is stopped ("Let a run settle"): until the block
+# height is $SETTLE past what it is now. Every blockhash the run used was fetched before now and
+# lasts 150 blocks, so by then whatever it sent has landed or expired, however slow the blocks come.
+# Only stopped runs need it here: after a run that ends on its own, the check must find every mint
+# done, so an update still in flight could only fail the rehearsal, never pass it.
+settle() {
+  local from now i
+  from=$(solana block-height --url "$RPC")
+  for ((i = 0; i < 360; i++)); do
+    sleep 5
+    now=$(solana block-height --url "$RPC") || continue
+    if ((now >= from + SETTLE)); then
+      echo "  settled: block height $from, then $now"
+      return
+    fi
+  done
+  die "the block height didn't reach $((from + SETTLE)) in 30 minutes"
+}
+
 # Starts a send and stops it as Ctrl-C does, once the update authority has paid for an update:
-# SIGINT to its process group. Metaboss has no handler for it and stops at once. Then waits for the
-# transactions already sent to land or expire.
+# SIGINT to its process group. Metaboss has no handler for it and stops at once. Then lets it settle.
 interrupt() { # send command...
   local start now pid status=0 i
   start=$(balance)
@@ -170,8 +201,8 @@ interrupt() { # send command...
   done
   kill -INT -- "-$pid" 2>/dev/null || die "the run ended before it could be stopped"
   wait "$pid" || status=$?
-  echo "  stopped (exit $status) after it paid $((start - $(balance))) lamports; waiting ${SETTLE}s for what it sent"
-  sleep "$SETTLE"
+  echo "  stopped (exit $status) after it paid $((start - $(balance))) lamports; waiting $SETTLE blocks for what it sent"
+  settle
 }
 
 # The last check found some mints at their new URI and some not yet.
@@ -209,7 +240,7 @@ for key in "$CREATOR_KEY" "$MUD_CREATOR_KEY"; do # a creator pays to sign its fi
   (($(solana balance "$address" --url "$RPC" --lamports | cut -d' ' -f1) >= 5000000)) ||
     solana transfer "$address" 0.01 --from "$UA_KEY" --fee-payer "$UA_KEY" --allow-unfunded-recipient --url "$RPC" >/dev/null
 done
-record "devnet rehearsal $(basename "$RUN") on $RPC, update authority $UA"
+record "devnet rehearsal $(basename "$RUN") on $(endpoint), update authority $UA"
 record "$("$MB49" --version), $("$MB17" --version)"
 
 step "fixtures"
@@ -255,7 +286,7 @@ interrupt send49 "$P" metaboss-0.49.0.json
 echo "  the cache file is empty: a stopped run is finished by sending the same file again"
 check 1 "$P" "$RUN/psg/after-stop"
 midway
-record "Piggy SOL Gang: stopped midway, Metaboss's cache file empty; $(head -1 "$RUN/psg/after-stop.txt")"
+record "Piggy SOL Gang: stopped midway and settled $SETTLE blocks, Metaboss's cache file empty; $(head -1 "$RUN/psg/after-stop.txt")"
 
 step "Piggy SOL Gang: send the same file again"
 send49 "$P" metaboss-0.49.0.json | indent
@@ -280,7 +311,7 @@ step "Piggy Girl Gang, Metaboss 0.17.0: stop a run midway"
 interrupt send17 "$P" metaboss-0.17.0.json
 check 1 "$P" "$RUN/pgg/after-stop"
 midway
-record "Piggy Girl Gang: stopped midway; $(head -1 "$RUN/pgg/after-stop.txt")"
+record "Piggy Girl Gang: stopped midway and settled $SETTLE blocks; $(head -1 "$RUN/pgg/after-stop.txt")"
 
 step "Piggy Girl Gang: send the same file again"
 send17 "$P" metaboss-0.17.0.json | indent

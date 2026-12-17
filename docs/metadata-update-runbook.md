@@ -61,7 +61,9 @@ Decode writes no file for a mint whose metadata account is closed or emptied by 
 pnpm uris plan $S --mints $MINTS --before $R/before --rpc $RPC --out $R/stage-1 --only stage-1.json
 ```
 
-The plan prints how many mints are live, burned (with their metadata left open or closed), already at their new URI, refused and to update, and the update authority. If any mint is refused, it lists why, writes nothing and exits 3. Otherwise the stage folder gets:
+The plan prints how many mints are live, burned (with their metadata left open or closed), already at their new URI, refused and to update, and the update authority. With `--limit`, it also prints how many of those the stage plans. If any mint is refused, it lists why, writes nothing and exits 3.
+
+Otherwise it writes the stage folder, whole or not at all: a plan that fails part way leaves no folder to send from. `--out` must be a new folder. The plan won't write into one that exists, because a stage folder also collects that stage's decodes and Metaboss's cache file. The stage folder gets:
 
 - `metaboss-0.49.0.json` and `metaboss-0.17.0.json`: the new-URIs files (`[{"mint_account", "new_uri"}]`), one for each version that has mints to send;
 - `rollback/`: the same files, holding each mint's URI from `before/`;
@@ -72,14 +74,19 @@ Burned mints are reported and left out.
 
 ### 3. Send
 
+Send each file the plan wrote, with the version it's named after, one at a time. Start with 0.49.0's:
+
 ```sh
 cd $R/stage-1
 RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2
+```
+
+Read what it printed before you send anything else, and stop if a stop condition holds (Stop conditions). Otherwise send 0.17.0's:
+
+```sh
 RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u metaboss-0.17.0.json
 cd -
 ```
-
-Send each file the plan wrote, with the version it's named after.
 
 - **Both versions:**
   - Always set `RUST_LOG=error`. Both exit 0 even when updates fail, and 0.17.0 prints a failure only with it.
@@ -132,7 +139,7 @@ Measured on devnet (Rehearsal, below):
 
 | Version | Fee per update | Compute units |
 | --- | --- | --- |
-| 0.49.0, `--priority medium` | 13,700 lamports on average | about 34,000 to 37,500 |
+| 0.49.0, `--priority medium` | about 13,700 lamports on average | about 34,000 to 37,500 |
 | 0.17.0 | 5,000 lamports | 31,556; 33,685 on the copied Piggy Girl Gang account |
 
 On mainnet, the 2026-08-29 UpdateMetadataAccountV2 on `127zbDtA…`'s metadata account used 30,490 compute units and paid 5,000 lamports. Each live mint takes one update. Reruns and burned mints cost nothing.
@@ -157,14 +164,24 @@ Stop sending (Ctrl-C) and find the cause before anything else is sent when:
 
 ## Rollback
 
-A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. Start only once the last forward run has settled (step 3), so that no update it sent can still land after the rollback. For each stage, send its rollback files the same way, with the same version, from its folder. Then decode into a new folder and check with `--rollback`:
+A stage's `rollback/` files hold the URIs its mints had in `before/`, and a stage plans only its own mints. So roll back every stage you sent: `stage-1`, then `stage-2` and `all` if you sent them. Start only once the last forward run has settled (step 3), so that no update it sent can still land after the rollback. For each stage, send its rollback files as in step 3, from its folder. Start with 0.49.0's:
 
 ```sh
 D=$R/stage-1   # then $R/stage-2 and $R/all
 cd $D
 RUST_LOG=error $T/metaboss-0.49.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.49.0.json --rate-limit 5 --priority medium --retries 2
+```
+
+Read what it printed before you send anything else, and stop if a stop condition holds. Otherwise send 0.17.0's:
+
+```sh
 RUST_LOG=error RAYON_NUM_THREADS=4 $T/metaboss-0.17.0 update uri-all -k $KEY -r $RPC -u rollback/metaboss-0.17.0.json
 cd -
+```
+
+Let the run settle (step 3), then decode into a new folder and check with `--rollback`:
+
+```sh
 $T/metaboss-0.49.0 decode mint -L $D/mints.json --full -o $D/after-rollback -r $RPC
 pnpm uris check $D --after $D/after-rollback --rpc $RPC --rollback
 ```
@@ -210,36 +227,36 @@ Run both rehearsals with the pinned binaries before any mainnet update. Each one
 
 Each fixture stands in for a Piggy Girl Gang mint, the one collection uploaded so far, so its new URI comes from that manifest.
 
-The script then runs this runbook's steps against them. The results go to `runs/devnet/<time>/results.txt`. The run of 2026-12-14:
+The script then runs this runbook's steps against them. The results go to `runs/devnet/<time>/results.txt`. The run of 2026-12-17:
 
 ```text
-devnet rehearsal 20261214T075053Z on https://api.devnet.solana.com, update authority DNQsUoxiduKTbFnjTfacgbMpTM6G7XDr3RCoYWn9Geki
+devnet rehearsal 20261217T134937Z on https://api.devnet.solana.com, update authority DNQsUoxiduKTbFnjTfacgbMpTM6G7XDr3RCoYWn9Geki
 Metaboss 0.49.0, Metaboss 0.17.0
 60 fixtures cost 807415120 lamports
 PSG plan: 18 live, 2 burned (1 with their metadata left open), 0 already at their new URI, 0 refused, 18 to update
 PGG plan: 19 live, 1 burned (1 with their metadata left open), 0 already at their new URI, 0 refused, 19 to update
 PMUD plan: 19 live, 1 burned (0 with their metadata left open), 0 already at their new URI, 0 refused, 19 to update
 no new-URIs file lists a burned fixture
-Piggy SOL Gang: stopped midway, Metaboss's cache file empty; piggy-girl-gang: 18 planned: 5 at their new URI, 12 not yet, 1 burned since the plan, 0 missing from --after
+Piggy SOL Gang: stopped midway and settled 200 blocks, Metaboss's cache file empty; piggy-girl-gang: 18 planned: 2 at their new URI, 15 not yet, 1 burned since the plan, 0 missing from --after
 Piggy SOL Gang: finished by the same file; the mint burned after planning tried 3 times, then left in the cache file; piggy-girl-gang: 18 planned: 17 at their new URI, 0 not yet, 1 burned since the plan, 0 missing from --after
 Piggy SOL Gang: a retry from the cache file tried it 3 times again, then ended with it in the cache file
 Piggy SOL Gang: sending again sent nothing, paid nothing, and the URIs stayed
-Piggy Girl Gang: stopped midway; piggy-girl-gang: 19 planned: 3 at their new URI, 15 not yet, 1 burned since the plan, 0 missing from --after
+Piggy Girl Gang: stopped midway and settled 200 blocks; piggy-girl-gang: 19 planned: 6 at their new URI, 12 not yet, 1 burned since the plan, 0 missing from --after
 Piggy Girl Gang: finished by the same file; piggy-girl-gang: 19 planned: 18 at their new URI, 0 not yet, 1 burned since the plan, 0 missing from --after
 Piggy Girl Gang: sending again sent nothing, paid nothing, and the URIs stayed
 Pig Mud: three stages; piggy-girl-gang: 19 planned: 19 at their new URI, 0 not yet, 0 burned since the plan, 0 missing from --after
-Metaboss 0.49.0 --priority medium: 19 updates cost 260292 lamports, 13699 each; the last: Fee: ◎0.000013188 Compute Units Consumed: 34416
+Metaboss 0.49.0 --priority medium: 19 updates cost 259212 lamports, 13642 each; the last: Fee: ◎0.000013188 Compute Units Consumed: 34416
 Piggy Girl Gang: rolled back and forward again
 Metaboss 0.17.0: 19 updates cost 95000 lamports, 5000 each; the last: Fee: ◎0.000005 Compute Units Consumed: 31556
 Piggy SOL Gang: rolled back and forward again
-all checks passed; the update authority has 806058635 lamports left
+all checks passed; the update authority has 506463204 lamports left
 ```
 
 The devnet fixtures can't have Piggy Girl Gang's exact shape. The program no longer creates metadata without a token standard, so they get FungibleAsset, which 0.17.0 updates the same way.
 
 ### Local validator
 
-`bash scripts/rehearse-localnet.sh` covers Piggy Girl Gang's exact shape. It runs mainnet's Token Metadata program on a local validator, with copies of a live Piggy Girl Gang mint (`127zbDtA…`) and its metadata account whose update authority is swapped for the test key. The run of 2026-12-14:
+`bash scripts/rehearse-localnet.sh` covers Piggy Girl Gang's exact shape. It runs mainnet's Token Metadata program on a local validator, with copies of a live Piggy Girl Gang mint (`127zbDtA…`) and its metadata account whose update authority is swapped for the test key. The run of 2026-12-17:
 
 - The plan sends the mint with 0.17.0, because its token standard is unset (`null`).
 - 0.49.0 (UpdateV1) fails with `IncorrectOwner` on both tries. Nothing changes and nothing is paid.
