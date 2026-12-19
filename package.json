@@ -6,6 +6,7 @@
   "scripts": {
     "upload": "node --env-file-if-exists=.env.local scripts/upload.mjs",
     "verify": "node scripts/verify.mjs",
+    "uris": "node scripts/uris.mjs",
     "test": "node --test"
   },
   "dependencies": {

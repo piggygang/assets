@@ -57,6 +57,16 @@ pnpm verify <slug>
 
 `manifests/<slug>.images.sha256`, `manifests/<slug>.json.sha256` and `manifests/collections.sha256` record what the store holds. They use sha256sum's format with store paths, the same as the PIG-217 backup's manifests, so `diff` compares an upload with the backup and `shasum -a 256 -c` checks a local copy. `pnpm upload` writes them. Commit them after each upload, and don't edit them by hand.
 
+## On-chain URIs
+
+[Metaboss](https://github.com/samuelvanderwaal/metaboss) points each Token Metadata NFT's on-chain URI at its JSON here, and `pnpm uris` plans and checks that update (PIG-204). [docs/metadata-update-runbook.md](docs/metadata-update-runbook.md) is the procedure. `scripts/rehearse-devnet.sh` and `scripts/rehearse-localnet.sh` rehearse it, and no mainnet update runs before they pass.
+
+```sh
+bash scripts/install-metaboss.sh    # the two pinned Metaboss versions, as .tools/metaboss-<version>
+pnpm uris plan <slug> --mints <list> --before <dir> --rpc <url> --out <dir> [--only <list>] [--limit <n>]
+pnpm uris check <plan dir> --after <dir> --rpc <url> [--rollback]
+```
+
 ## Old Piggy Girl Gang paths
 
-The store still holds `piggy-girl-gang-images/<mint>.png` and `piggy-girl-gang-json/<mint>.json`, and the domain doesn't serve them. They stay until PIG-207 points the on-chain URIs at this domain and the indexer, Explorer and the raffles fixtures stop using them.
+The store still holds `piggy-girl-gang-images/<mint>.png` and `piggy-girl-gang-json/<mint>.json`, and the domain doesn't serve them. They stay until PIG-207 points the on-chain URIs at this domain, the indexer, Explorer and the raffles fixtures stop using them, and rolling PIG-207 back is no longer an option: a rollback points the NFTs at these paths again ([runbook](docs/metadata-update-runbook.md#rollback)).

@@ -15,6 +15,7 @@ Use pnpm (version pinned via `packageManager` in package.json; Node 24 via `.too
 - `pnpm test`: the unit tests (`node --test`), which CI runs
 - `pnpm upload <slug> --from <dir> [--dry-run]`: upload to the store (README, "Uploading")
 - `pnpm verify <slug> [--sample <n>]`: read files back through the domain and check them against the manifests
+- `pnpm uris plan|check …`: plan and check the on-chain URI update that Metaboss sends (docs/metadata-update-runbook.md)
 
 ## How it fits together
 
@@ -23,3 +24,4 @@ Use pnpm (version pinned via `packageManager` in package.json; Node 24 via `.too
 - There is no staging store, so every upload is production. Dry-run first, and upload only when the task asks for it. The token lives only in `.env.local`: never print it or write it anywhere else.
 - `manifests/` is data of record, written only by `pnpm upload`. Never hand-edit it or regenerate it from another source.
 - Never replace an image under an existing key, because browsers may cache it for a year: a new image gets a new key. JSON may be replaced. The domain's CDN then serves the old copy for up to a day unless the `assets` project's CDN cache is purged.
+- A Metaboss update on mainnet rewrites NFTs that people hold. Send one only when the task asks for it, and only as docs/metadata-update-runbook.md says. Keypairs stay outside the repo; `runs/` and `.tools/` are gitignored.
