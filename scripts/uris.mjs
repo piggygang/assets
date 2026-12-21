@@ -21,7 +21,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { collectionSlugs, compare, readManifest, readVercelConfig, servedStore, setsOf } from "./lib.mjs";
+import { collectionSlugs, compare, readManifest, readMintList, readVercelConfig, servedStore, setsOf } from "./lib.mjs";
 import { checkUpdates, newUrisFile, planUpdates, readSupplies } from "./metadata.mjs";
 
 const USAGE = `usage:
@@ -68,9 +68,9 @@ async function plan(slug) {
   const manifest = await readManifest(manifestName);
   if (manifest.size === 0) fail(`manifests/${manifestName} lists nothing: upload ${slug}'s JSON first`);
 
-  let mints = await readMintList(opts.mints, "--mints");
+  let mints = await mintList(opts.mints, "--mints");
   if (opts.only) {
-    const only = await readMintList(opts.only, "--only");
+    const only = await mintList(opts.only, "--only");
     const listed = new Set(mints);
     const strays = only.filter((mint) => !listed.has(mint));
     if (strays.length) fail(`--only: not in --mints: ${strays.join(", ")}`);
@@ -159,11 +159,8 @@ async function readJson(file, what) {
   }
 }
 
-async function readMintList(file, what) {
-  const list = await readJson(file, what);
-  if (!Array.isArray(list) || !list.every((m) => typeof m === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m))) fail(`${what}: expected a JSON array of mint addresses`);
-  if (new Set(list).size !== list.length) fail(`${what}: lists a mint twice`);
-  return list;
+function mintList(file, what) {
+  return readMintList(file, what).catch((err) => fail(err.message));
 }
 
 /** Metaboss writes one <mint>.json per decoded mint; a mint without one has no metadata account, or wasn't read. */

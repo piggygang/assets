@@ -147,12 +147,37 @@ export async function writeManifest(name, entries, dir = MANIFESTS) {
   await fs.rename(file + ".tmp", file);
 }
 
-// Beside the json/ that `pnpm build-json` writes: the sha256 of each file it checked.
+/** The images on the domain that a token's or a collection's JSON links, as store paths. */
+export function linkedImages(json) {
+  const files = json?.properties?.files;
+  const urls = [json?.image, ...(Array.isArray(files) ? files.map((file) => file?.uri) : [])];
+  const ours = urls.filter((url) => typeof url === "string" && url.startsWith(`${ORIGIN}/`));
+  return [...new Set(ours)].map((url) => url.slice(ORIGIN.length + 1));
+}
+
+/** The images among these store paths that the manifests don't list, by the manifest each belongs in. */
+export async function imagesNotUploaded(pathnames) {
+  const byManifest = new Map();
+  for (const pathname of new Set(pathnames)) {
+    const { manifest } = setsOf(pathname.split("/")[0]).images;
+    if (!byManifest.has(manifest)) byManifest.set(manifest, []);
+    byManifest.get(manifest).push(pathname);
+  }
+  const missing = new Map();
+  for (const [name, listed] of byManifest) {
+    const manifest = await readManifest(name);
+    const absent = listed.filter((pathname) => !manifest.has(pathname));
+    if (absent.length) missing.set(name, absent);
+  }
+  return missing;
+}
+
+// Beside the json/ that `pnpm build-json` and `pnpm build-pig-mud` write: the sha256 of each file they checked.
 export const BUILD_MANIFEST = "json.sha256";
 
 /**
- * The JSON paths under root that aren't as `pnpm build-json` checked them: changed, added or removed
- * since. None for a tree it didn't write, such as the PIG-217 backup.
+ * The JSON paths under root that aren't as the build checked them: changed, added or removed
+ * since. None for a tree no build wrote, such as the PIG-217 backup.
  */
 export async function changedSinceBuild(root, slug, files) {
   const name = `${slug}/${BUILD_MANIFEST}`;
@@ -161,6 +186,39 @@ export async function changedSinceBuild(root, slug, files) {
   const built = parseManifest(text, name);
   const found = new Map(files.map((file) => [file.pathname, file.sha256]));
   return [...new Set([...built.keys(), ...found.keys()])].filter((p) => built.get(p) !== found.get(p)).sort(compare);
+}
+
+/**
+ * Writes built JSON as the folder dest, whole or not at all: json/, json.sha256 and, given a report,
+ * report.json. Each file has its store pathname and its text as `built`. The build goes into a new
+ * folder beside dest, which then takes its name.
+ */
+export async function writeBuild(dest, files, report) {
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = await fs.mkdtemp(path.join(path.dirname(dest), `.${path.basename(dest)}-`));
+  try {
+    await fs.mkdir(path.join(tmp, "json"));
+    await pool(files, 16, (file) => fs.writeFile(path.join(tmp, "json", path.basename(file.pathname)), file.built));
+    await fs.writeFile(path.join(tmp, BUILD_MANIFEST), formatManifest(files.map((file) => [file.pathname, sha256(file.built)])));
+    if (report) await fs.writeFile(path.join(tmp, "report.json"), JSON.stringify(report, null, 2) + "\n");
+    await fs.rename(tmp, dest);
+  } catch (err) {
+    await fs.rm(tmp, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+/** Reads a JSON array of mint addresses, such as the indexer's mint lists. `what` names it in errors. */
+export async function readMintList(file, what) {
+  let list;
+  try {
+    list = JSON.parse(await fs.readFile(file, "utf8"));
+  } catch (err) {
+    throw new Error(`${what}: ${err.code === "ENOENT" ? `${file} not found` : err.message}`);
+  }
+  if (!Array.isArray(list) || !list.every((m) => typeof m === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m))) throw new Error(`${what}: expected a JSON array of mint addresses`);
+  if (new Set(list).size !== list.length) throw new Error(`${what}: lists a mint twice`);
+  return list;
 }
 
 /**

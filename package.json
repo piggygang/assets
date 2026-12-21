@@ -6,6 +6,7 @@
   "scripts": {
     "upload": "node --env-file-if-exists=.env.local scripts/upload.mjs",
     "build-json": "node scripts/build-json.mjs",
+    "build-pig-mud": "node scripts/build-pig-mud.mjs",
     "verify": "node scripts/verify.mjs",
     "uris": "node scripts/uris.mjs",
     "test": "node --test"

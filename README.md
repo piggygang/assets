@@ -50,6 +50,7 @@ pnpm verify <slug>
 - `<dir>` mirrors the store: `<dir>/<slug>/images/`, `<dir>/<slug>/json/` and `<dir>/collections/<slug>.json`. The PIG-217 backup has this layout, so its root works as `--from`. Its JSON still has the old links: upload that set with `--only images`, and build the JSON first (Building the JSON).
 - `--only images|json|collection` picks the sets to upload and can be repeated. `--limit <n>` sends only the first n files, for a smoke test.
 - A file is skipped when its manifest records the same sha256 and the store has a file of that size at its path. Everything else is uploaded, replacing what differs. Files in the store that aren't under `--from` are left alone.
+- Images go first, and the JSON follows only once every image of the run is up. JSON that links an image on this domain is refused when the manifests don't list that image and the run doesn't send it.
 - The manifests are saved as uploads land and on Ctrl-C, so a re-run continues where the last one stopped.
 - `pnpm verify <slug>` reads every file in the manifests back through the domain and checks its sha256, `content-type`, `cache-control` and CORS header. `--sample <n>` checks a random n per set instead.
 
@@ -68,7 +69,24 @@ pnpm upload <slug> --from runs/json --only json --dry-run
 - Every built file must link its own image, link nothing outside our domains and pass the checks for the Metaplex JSON standard. If one doesn't, the build lists why, writes nothing and exits 1.
 - `<out>/<slug>/` gets `json/`, `json.sha256` (what the build checked) and `report.json` (each file's changes, old value and new). `<out>/<slug>/` must not exist yet.
 - `pnpm upload` refuses JSON that no longer matches the `json.sha256` beside it: a file changed, added or removed since the build. Build it again into a new folder.
-- Pig Mud's JSON is generated instead, because its old hosts are dead (PIG-200).
+
+### Pig Mud
+
+Pig Mud's old hosts are dead, so there is no JSON to rebuild. `pnpm build-pig-mud` generates it from what DAS has for each mint (PIG-200).
+
+```sh
+I=../indexer/config/mainnet-beta/seeds/pig-mud.mints.json    # the indexer's mint list
+RPC=https://api.mainnet-beta.solana.com
+pnpm build-pig-mud --mints $I --rpc $RPC                      # a dry run
+pnpm build-pig-mud --mints $I --rpc $RPC --out runs/pig-mud
+mkdir runs/pig-mud/pig-mud/images && cp <mud.png> runs/pig-mud/pig-mud/images/mud.png
+pnpm upload pig-mud --from runs/pig-mud --dry-run
+```
+
+- The RPC has to serve the DAS methods `getAsset` and `getAssetBatch`. The public endpoint did on 2026-12-21. If it stops, use a provider's.
+- The name, symbol, creators and royalty are the chain's. The image, the links and the description are the same for every Pig Mud, and `attributes` is empty: the old JSON's only trait repeated the name.
+- Every listed mint gets a file, burned ones too. A mint DAS doesn't have, one that isn't a Pig Mud or a name used twice stops the build: it lists why, writes nothing and exits 1.
+- `mud.png` is the original art, 1600×1600, sha256 `50ebf5dc43ca86b3fbb2110bba0091ba2e86428667e35f8b77483f9eb8c10fcc`. The team archive's copy is byte for byte what the old host served ([Wayback Machine, 2024-03-04](https://web.archive.org/web/20240304171750/https://shdw-drive.genesysgo.net/4BmrpDTtePAebAUXpZSdR2KCM6ziU6eL1wQZa2US8wKx/mud.png)).
 
 ## Manifests
 
