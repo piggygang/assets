@@ -9,11 +9,13 @@
 // A file is skipped when manifests/ already records its sha256 and the store holds a file of that
 // size at its path; everything else is uploaded, replacing what differs. The manifests are saved as
 // uploads land and on Ctrl-C, so a run that stops part-way continues where it left off.
+//
+// When <dir> comes from `pnpm build-json`, JSON that isn't byte for byte what the build checked is refused.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { BlobServiceNotAvailable, BlobServiceRateLimited, BlobUnknownError, list, put } from "@vercel/blob";
-import { KINDS, collectionSlugs, inSet, localFiles, plan, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256, sleep, writeManifest } from "./lib.mjs";
+import { BUILD_MANIFEST, KINDS, changedSinceBuild, collectionSlugs, inSet, localFiles, plan, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256, sleep, writeManifest } from "./lib.mjs";
 
 const USAGE = "usage: pnpm upload <slug> --from <dir> [--only images|json|collection] [--dry-run] [--limit <n>] [--concurrency <n>]";
 
@@ -61,6 +63,12 @@ await pool(files, 16, async (file) => {
   file.sha256 = sha256(bytes);
   file.size = bytes.length;
 });
+
+// JSON from build-json goes up only as the build checked it. A change later in the run is caught before its put().
+if (kinds.includes("json")) {
+  const changed = await changedSinceBuild(root, slug, files.filter((f) => f.set.kind === "json"));
+  if (changed.length) fail(`${changed.length} files aren't as ${slug}/${BUILD_MANIFEST} records them, e.g. ${changed[0]}: build the JSON again into a new folder`);
+}
 
 const manifests = new Map();
 for (const kind of kinds) manifests.set(sets[kind].manifest, await readManifest(sets[kind].manifest));

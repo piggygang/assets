@@ -18,5 +18,6 @@ id.json
 # the pinned Metaboss builds (scripts/install-metaboss.sh)
 /.tools
 
-# metadata update runs: Metaboss snapshots, plans and cache files (docs/metadata-update-runbook.md)
+# metadata update runs: Metaboss snapshots, plans and cache files (docs/metadata-update-runbook.md),
+# and built JSON (README, Building the JSON)
 /runs

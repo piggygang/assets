@@ -47,11 +47,28 @@ pnpm upload <slug> --from <dir>
 pnpm verify <slug>
 ```
 
-- `<dir>` mirrors the store: `<dir>/<slug>/images/`, `<dir>/<slug>/json/` and `<dir>/collections/<slug>.json`. The PIG-217 backup has this layout, so its root works as `--from`. Use `--only images` while the JSON still needs rebuilding.
+- `<dir>` mirrors the store: `<dir>/<slug>/images/`, `<dir>/<slug>/json/` and `<dir>/collections/<slug>.json`. The PIG-217 backup has this layout, so its root works as `--from`. Its JSON still has the old links: upload that set with `--only images`, and build the JSON first (Building the JSON).
 - `--only images|json|collection` picks the sets to upload and can be repeated. `--limit <n>` sends only the first n files, for a smoke test.
 - A file is skipped when its manifest records the same sha256 and the store has a file of that size at its path. Everything else is uploaded, replacing what differs. Files in the store that aren't under `--from` are left alone.
 - The manifests are saved as uploads land and on Ctrl-C, so a re-run continues where the last one stopped.
 - `pnpm verify <slug>` reads every file in the manifests back through the domain and checks its sha256, `content-type`, `cache-control` and CORS header. `--sample <n>` checks a random n per set instead.
+
+## Building the JSON
+
+`pnpm build-json` rebuilds a collection's JSON with its links on our domains, from the PIG-217 backup or any copy laid out like the store (PIG-191).
+
+```sh
+pnpm build-json <slug> --from <dir>                     # a dry run: checks every file and prints what would change
+pnpm build-json <slug> --from <dir> --out runs/json
+pnpm upload <slug> --from runs/json --only json --dry-run
+```
+
+- It changes `external_url`, `image`, `properties.files[].uri` and any `piggygang.xyz` in `description`, and leaves every other byte as it was. A source that isn't in `JSON.stringify`'s two-space format is refused, because writing it back would change more.
+- An image moves to the folder of the collection its old host held, under the same file name. Each Piggy Gang file also links the Piggy SOL Gang art it was made from, so `/piggy-gang/json/` needs `/piggy-sol-gang/images/` uploaded too. The build says how many linked images `manifests/` doesn't list yet.
+- Every built file must link its own image, link nothing outside our domains and pass the checks for the Metaplex JSON standard. If one doesn't, the build lists why, writes nothing and exits 1.
+- `<out>/<slug>/` gets `json/`, `json.sha256` (what the build checked) and `report.json` (each file's changes, old value and new). `<out>/<slug>/` must not exist yet.
+- `pnpm upload` refuses JSON that no longer matches the `json.sha256` beside it: a file changed, added or removed since the build. Build it again into a new folder.
+- Pig Mud's JSON is generated instead, because its old hosts are dead (PIG-200).
 
 ## Manifests
 
