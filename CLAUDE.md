@@ -14,6 +14,7 @@ Use pnpm (version pinned via `packageManager` in package.json; Node 24 via `.too
 
 - `pnpm test`: the unit tests (`node --test`), which CI runs
 - `pnpm build-json <slug> --from <dir> [--out <dir>]`: rebuild a collection's JSON with its links on our domains; a dry run without `--out` (README, "Building the JSON")
+- `pnpm build-pig-mud --mints <list> --rpc <url> [--out <dir>]`: generate Pig Mud's JSON from DAS (README, "Pig Mud")
 - `pnpm upload <slug> --from <dir> [--dry-run]`: upload to the store (README, "Uploading")
 - `pnpm verify <slug> [--sample <n>]`: read files back through the domain and check them against the manifests
 - `pnpm uris plan|check …`: plan and check the on-chain URI update that Metaboss sends (docs/metadata-update-runbook.md)

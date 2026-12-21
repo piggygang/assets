@@ -126,7 +126,8 @@ export async function readSupplies(rpc, mints) {
   return supplies;
 }
 
-async function call(rpc, method, params) {
+/** One JSON-RPC call, tried again while the endpoint is rate-limiting or failing. */
+export async function call(rpc, method, params) {
   for (let attempt = 1; ; attempt++) {
     let failure;
     try {

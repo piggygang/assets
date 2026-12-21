@@ -17,7 +17,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { BUILD_MANIFEST, ORIGIN, collectionSlugs, formatManifest, localFiles, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256 } from "./lib.mjs";
+import { BUILD_MANIFEST, ORIGIN, collectionSlugs, localFiles, pool, readManifest, readVercelConfig, servedStore, setsOf, writeBuild } from "./lib.mjs";
 import { diff, formatToken, linkProblems, metaplexProblems, parseSource, rebuild, strayChanges } from "./token-json.mjs";
 
 const USAGE = "usage: pnpm build-json <slug> --from <dir> [--out <dir>]";
@@ -77,7 +77,8 @@ console.log("  nothing else changes, and every file passes the Metaplex checks")
 for (const [name, count] of missing) console.log(`  ${count} linked images aren't in manifests/${name}: upload them before this JSON`);
 if (!dest) process.exit(0);
 
-await writeBuild();
+const report = { slug, files: files.length, changed: changed.length, fields, changes: Object.fromEntries(changed.map((file) => [file.pathname, file.changes])) };
+await writeBuild(dest, files, report);
 console.log(`wrote ${dest}: json/ (${files.length} files), ${BUILD_MANIFEST}, report.json`);
 
 /** Counts the changes by field and by what was replaced with what, with file names left out of URLs. */
@@ -110,21 +111,4 @@ async function imagesNotUploaded(files) {
     if (count) counts.push([name, count]);
   }
   return counts;
-}
-
-/** Writes the build into a new folder beside its destination, which then takes its name. */
-async function writeBuild() {
-  await fs.mkdir(path.dirname(dest), { recursive: true });
-  const tmp = await fs.mkdtemp(path.join(path.dirname(dest), `.${slug}-`));
-  try {
-    await fs.mkdir(path.join(tmp, "json"));
-    await pool(files, 16, (file) => fs.writeFile(path.join(tmp, "json", path.basename(file.pathname)), file.built));
-    await fs.writeFile(path.join(tmp, BUILD_MANIFEST), formatManifest(files.map((file) => [file.pathname, sha256(file.built)])));
-    const report = { slug, files: files.length, changed: changed.length, fields, changes: Object.fromEntries(changed.map((file) => [file.pathname, file.changes])) };
-    await fs.writeFile(path.join(tmp, "report.json"), JSON.stringify(report, null, 2) + "\n");
-    await fs.rename(tmp, dest);
-  } catch (err) {
-    await fs.rm(tmp, { recursive: true, force: true });
-    throw err;
-  }
 }

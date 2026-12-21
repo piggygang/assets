@@ -168,5 +168,10 @@ test("plan refuses a slug vercel.json does not serve, and a collection with no m
   const dir = await folder({ "mints.json": [A] });
   const args = ["--mints", path.join(dir, "mints.json"), "--before", dir, "--rpc", rpc, "--out", path.join(dir, "plan")];
   await assert.rejects(uris("plan", "piggy-dao", ...args), (err) => err.code === 2 && /does not serve this folder/.test(err.stderr));
-  await assert.rejects(uris("plan", "pig-mud", ...args), (err) => err.code === 2 && /pig-mud\.json\.sha256 lists nothing/.test(err.stderr));
+  // With pig-mud's manifest read as empty, whatever the repo's own holds.
+  const emptyManifest = `import fs from "node:fs/promises";
+    const read = fs.readFile;
+    fs.readFile = (file, ...rest) => (String(file).endsWith("pig-mud.json.sha256") ? Promise.resolve("") : read(file, ...rest));`;
+  const planned = run(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(emptyManifest)}`, path.join(REPO, "scripts/uris.mjs"), "plan", "pig-mud", ...args]);
+  await assert.rejects(planned, (err) => err.code === 2 && /pig-mud\.json\.sha256 lists nothing/.test(err.stderr));
 });
