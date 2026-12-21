@@ -90,13 +90,18 @@ test("a link off our domains is a problem wherever it is", () => {
   assert.deepEqual(linkProblems(built, "piggy-girl-gang", KEY), []);
   assert.match(linkProblems(built, "piggy-girl-gang", "other")[0], /^image is .*, expected .*\/other\.png$/);
   assert.match(linkProblems(built, "piggy-gang", KEY)[0], /^image is /);
-  const links = { "https://x.com/piggysolgang": /links/, "Art: ipfs://abc": /links/, "https://piggygang.net.evil.example/": /links/, "[site](//example.org/info)": /links \/\/example\.org\/info$/, "piggygang.xyz": /names piggygang\.xyz/ };
+  const links = { "https://x.com/piggysolgang": /links/, "Art: ipfs://abc": /links/, "https://piggygang.net.evil.example/": /links/, "[site](//example.org/info)": /links \/\/example\.org\/info$/, "[site](https:example.org)": /links https:example\.org$/, "piggygang.xyz": /names piggygang\.xyz/ };
   for (const [value, why] of Object.entries(links)) {
     const problems = linkProblems({ ...built, attributes: [{ trait_type: "Link", value }] }, "piggy-girl-gang", KEY);
     assert.equal(problems.length, 1, value);
     assert.match(problems[0], why);
     assert.match(problems[0], /^attributes\[0\]\.value /);
   }
+  // A URL field is parsed whole, so its host can't hide behind what the text scan stops at.
+  for (const url of ["https://example.org/a.mp4", "https:example.org/a.mp4", "https:/example.org/a.mp4", "https://piggygang.net\t.example.org/a.mp4", "https://piggygang.net(.example.org/a.mp4", "//example.org/a.mp4"]) {
+    assert.deepEqual(linkProblems({ ...built, animation_url: url }, "piggy-girl-gang", KEY), [`animation_url still links ${url}`]);
+  }
+  assert.deepEqual(linkProblems({ ...built, animation_url: "https://assets.piggygang.net/a.mp4" }, "piggy-girl-gang", KEY), []);
   for (const description of ["https://piggygang.net/mud", "[site](//piggygang.net/mud)", "art // code"]) {
     assert.deepEqual(linkProblems({ ...built, description }, "piggy-girl-gang", KEY), [], description);
   }

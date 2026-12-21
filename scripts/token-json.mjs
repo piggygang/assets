@@ -61,6 +61,11 @@ export function strayChanges(changes) {
   return changes.filter((change) => !MAY_CHANGE.test(change.path));
 }
 
+// The fields a reader takes as one URL, and links inside any other text: scheme://…, //host/… (which
+// takes the page's scheme) and https:host, which URL parsers read as https://host.
+const URL_FIELD = /^(image|animation_url|external_url|properties\.files\[\d+\]\.uri)$/;
+const LINK = /(?:\bhttps?:|(?:\b[a-z][a-z0-9+.-]*:)?\/\/)[^\s"'<>()]+/gi;
+
 /** What a built file still gets wrong: its own image, or a link off piggygang.net. */
 export function linkProblems(built, slug, key) {
   const problems = [];
@@ -68,9 +73,9 @@ export function linkProblems(built, slug, key) {
   if (built.image !== own) problems.push(`image is ${built.image}, expected ${own}`);
   for (const { path, value } of strings(built)) {
     if (/piggygang\.xyz/i.test(value)) problems.push(`${path} still names piggygang.xyz`);
-    // With or without a scheme: //host/path is a link too, and takes the page's scheme.
-    for (const [url] of value.matchAll(/(?:\b[a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>()]+/gi)) {
-      const origin = URL.canParse(url, SITE) ? new URL(url, SITE).origin : null;
+    for (const url of URL_FIELD.test(path) ? [value] : value.match(LINK) ?? []) {
+      const absolute = url.startsWith("//") ? `https:${url}` : url;
+      const origin = URL.canParse(absolute) ? new URL(absolute).origin : null;
       if (origin !== ORIGIN && origin !== SITE) problems.push(`${path} still links ${url}`);
     }
   }
