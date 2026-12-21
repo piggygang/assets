@@ -15,12 +15,9 @@ const ON_DOMAIN = new RegExp(`^${ORIGIN.replaceAll(".", "\\.")}/[a-z0-9-]+/image
 
 /** An image's URL on the domain. One that is already there stays; one from an unknown host is an error. */
 export function imageOnDomain(url) {
-  for (const [folder, slug] of MOVED) {
-    if (typeof url !== "string" || !url.startsWith(folder)) continue;
-    const moved = `${ORIGIN}/${slug}/images/${url.slice(folder.length)}`;
-    if (ON_DOMAIN.test(moved)) return moved;
-  }
-  if (ON_DOMAIN.test(url)) return url;
+  const [folder, slug] = MOVED.find(([folder]) => typeof url === "string" && url.startsWith(folder)) ?? [];
+  const moved = folder ? `${ORIGIN}/${slug}/images/${url.slice(folder.length)}` : url;
+  if (matches(ON_DOMAIN, moved)) return moved;
   throw new Error(`no place on the domain for the image ${JSON.stringify(url)}`);
 }
 
@@ -71,8 +68,9 @@ export function linkProblems(built, slug, key) {
   if (built.image !== own) problems.push(`image is ${built.image}, expected ${own}`);
   for (const { path, value } of strings(built)) {
     if (/piggygang\.xyz/i.test(value)) problems.push(`${path} still names piggygang.xyz`);
-    for (const [url] of value.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()]*/gi)) {
-      const origin = URL.canParse(url) ? new URL(url).origin : null;
+    // With or without a scheme: //host/path is a link too, and takes the page's scheme.
+    for (const [url] of value.matchAll(/(?:\b[a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>()]+/gi)) {
+      const origin = URL.canParse(url, SITE) ? new URL(url, SITE).origin : null;
       if (origin !== ORIGIN && origin !== SITE) problems.push(`${path} still links ${url}`);
     }
   }
@@ -81,6 +79,7 @@ export function linkProblems(built, slug, key) {
 
 const CATEGORIES = ["image", "video", "audio", "vr", "html"];
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const MIME_TYPE = /^[a-z]+\/[a-z0-9.+-]+$/;
 
 /**
  * What the file gets wrong by Metaplex's token metadata JSON standard for an NFT, plus the fields
@@ -91,12 +90,13 @@ export function metaplexProblems(token) {
   const problems = [];
   const expect = (ok, what) => ok || problems.push(what);
   const text = (value) => typeof value === "string" && value !== "";
-  const { name, symbol, description, image, external_url, attributes, properties, seller_fee_basis_points: fee } = token;
+  const { name, symbol, description, image, animation_url, external_url, attributes, properties, seller_fee_basis_points: fee } = token;
 
   expect(text(name), "name: expected text");
   expect(symbol === undefined || (text(symbol) && symbol.length <= 10), "symbol: expected 1 to 10 characters");
   expect(text(description), "description: expected text");
   expect(isUrl(image), "image: expected an https URL");
+  expect(animation_url === undefined || isUrl(animation_url), "animation_url: expected an https URL");
   expect(external_url === undefined || isUrl(external_url), "external_url: expected an https URL");
   expect(fee === undefined || (Number.isInteger(fee) && fee >= 0 && fee <= 10_000), "seller_fee_basis_points: expected a whole number from 0 to 10000");
 
@@ -111,16 +111,22 @@ export function metaplexProblems(token) {
   expect(Array.isArray(files) && files.some((file) => file?.uri === image), "properties.files: expected a list with the image in it");
   for (const [i, file] of Array.isArray(files) ? files.entries() : []) {
     expect(isUrl(file?.uri), `properties.files[${i}].uri: expected an https URL`);
-    expect(/^[a-z]+\/[a-z0-9.+-]+$/.test(file?.type), `properties.files[${i}].type: expected a MIME type`);
+    expect(matches(MIME_TYPE, file?.type), `properties.files[${i}].type: expected a MIME type`);
+    expect(file?.cdn === undefined || typeof file.cdn === "boolean", `properties.files[${i}].cdn: expected true or false`);
   }
 
   const creators = properties?.creators;
   if (creators !== undefined) {
     const list = Array.isArray(creators) ? creators : [];
-    expect(list.length > 0 && list.every((c) => ADDRESS.test(c?.address) && Number.isInteger(c?.share) && c.share >= 0), "properties.creators: expected addresses with whole shares");
+    expect(list.length > 0 && list.every((c) => matches(ADDRESS, c?.address) && Number.isInteger(c?.share) && c.share >= 0), "properties.creators: expected addresses with whole shares");
     expect(list.reduce((sum, c) => sum + c?.share, 0) === 100, "properties.creators: expected shares that add up to 100");
   }
   return problems;
+}
+
+/** RegExp.test alone would turn a one-item list into its text and pass it. */
+function matches(pattern, value) {
+  return typeof value === "string" && pattern.test(value);
 }
 
 function isUrl(value) {

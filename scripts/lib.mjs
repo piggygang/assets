@@ -147,6 +147,22 @@ export async function writeManifest(name, entries, dir = MANIFESTS) {
   await fs.rename(file + ".tmp", file);
 }
 
+// Beside the json/ that `pnpm build-json` writes: the sha256 of each file it checked.
+export const BUILD_MANIFEST = "json.sha256";
+
+/**
+ * The JSON paths under root that aren't as `pnpm build-json` checked them: changed, added or removed
+ * since. None for a tree it didn't write, such as the PIG-217 backup.
+ */
+export async function changedSinceBuild(root, slug, files) {
+  const name = `${slug}/${BUILD_MANIFEST}`;
+  const text = await fs.readFile(path.join(root, name), "utf8").catch(missingAsNull);
+  if (text === null) return [];
+  const built = parseManifest(text, name);
+  const found = new Map(files.map((file) => [file.pathname, file.sha256]));
+  return [...new Set([...built.keys(), ...found.keys()])].filter((p) => built.get(p) !== found.get(p)).sort(compare);
+}
+
 /**
  * Decides what to upload. A file is skipped only when the manifest already has its sha256 and
  * the store holds a file of the same size at its path; anything else is uploaded, replacing

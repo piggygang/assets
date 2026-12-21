@@ -9,15 +9,15 @@
 //
 // Without --out it's a dry run: it builds and checks every file, prints the report and writes nothing.
 // With --out it also writes <out>/<slug>/, whole or not at all: json/ for `pnpm upload <slug> --from
-// <out> --only json`, json.sha256 (the manifest that upload will save) and report.json (each file's
-// changes). It never writes into a folder that exists, where files of an earlier build could be left.
+// <out> --only json`, json.sha256 (what this build checked, which that upload holds the files to) and
+// report.json (each file's changes). It never writes into a folder that exists, where files of an earlier build could be left.
 //
 // A file with an image on an unknown host, a link that isn't on our domains, a change outside those
 // fields or a break with the Metaplex JSON standard is listed, and then nothing is written (exit 1).
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { ORIGIN, collectionSlugs, formatManifest, localFiles, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256 } from "./lib.mjs";
+import { BUILD_MANIFEST, ORIGIN, collectionSlugs, formatManifest, localFiles, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256 } from "./lib.mjs";
 import { diff, formatToken, linkProblems, metaplexProblems, parseSource, rebuild, strayChanges } from "./token-json.mjs";
 
 const USAGE = "usage: pnpm build-json <slug> --from <dir> [--out <dir>]";
@@ -36,7 +36,8 @@ const slugs = collectionSlugs(servedStore(await readVercelConfig()));
 const [slug] = positionals;
 if (positionals.length !== 1 || !opts.from) fail(USAGE);
 if (!slugs.includes(slug)) fail(`${slug}: vercel.json does not serve this folder (it serves ${slugs.join(", ")})`);
-const dest = opts.out && path.resolve(opts.out, slug);
+if (opts.out === "") fail(`--out is empty: name a folder, or leave it out for a dry run\n${USAGE}`);
+const dest = opts.out === undefined ? null : path.resolve(opts.out, slug);
 if (dest && (await fs.stat(dest).catch(() => null))) fail(`--out: ${dest} already exists; build into a new folder`);
 
 const root = path.resolve(opts.from);
@@ -77,7 +78,7 @@ for (const [name, count] of missing) console.log(`  ${count} linked images aren'
 if (!dest) process.exit(0);
 
 await writeBuild();
-console.log(`wrote ${dest}: json/ (${files.length} files), json.sha256, report.json`);
+console.log(`wrote ${dest}: json/ (${files.length} files), ${BUILD_MANIFEST}, report.json`);
 
 /** Counts the changes by field and by what was replaced with what, with file names left out of URLs. */
 function summarize(changes) {
@@ -118,7 +119,7 @@ async function writeBuild() {
   try {
     await fs.mkdir(path.join(tmp, "json"));
     await pool(files, 16, (file) => fs.writeFile(path.join(tmp, "json", path.basename(file.pathname)), file.built));
-    await fs.writeFile(path.join(tmp, "json.sha256"), formatManifest(files.map((file) => [file.pathname, sha256(file.built)])));
+    await fs.writeFile(path.join(tmp, BUILD_MANIFEST), formatManifest(files.map((file) => [file.pathname, sha256(file.built)])));
     const report = { slug, files: files.length, changed: changed.length, fields, changes: Object.fromEntries(changed.map((file) => [file.pathname, file.changes])) };
     await fs.writeFile(path.join(tmp, "report.json"), JSON.stringify(report, null, 2) + "\n");
     await fs.rename(tmp, dest);

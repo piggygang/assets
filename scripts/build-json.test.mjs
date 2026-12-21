@@ -73,6 +73,32 @@ test("--out writes a tree that upload takes, its manifest and the report", async
   await assert.rejects(buildJson("piggy-girl-gang", "--from", root, "--out", out), (err) => err.code === 2 && /already exists/.test(err.stderr));
 });
 
+test("upload takes a build's JSON only as the build checked it", async () => {
+  const root = await tree({ [`piggy-girl-gang/json/${A}.json`]: source(A), [`piggy-girl-gang/json/${B}.json`]: source(B) });
+  const out = path.join(root, "out");
+  await buildJson("piggy-girl-gang", "--from", root, "--out", out);
+  const env = { ...process.env };
+  delete env.BLOB_READ_WRITE_TOKEN;
+  const upload = () => run(process.execPath, [path.join(REPO, "scripts/upload.mjs"), "piggy-girl-gang", "--from", out, "--only", "json", "--dry-run"], { env });
+  assert.match((await upload()).stdout, /2 to upload/);
+
+  const file = path.join(out, `piggy-girl-gang/json/${A}.json`);
+  const built = await fs.readFile(file);
+  const refused = (err) => err.code === 2 && err.stderr.includes(`1 files aren't as piggy-girl-gang/json.sha256 records them, e.g. piggy-girl-gang/json/`);
+  await fs.writeFile(file, source(A));
+  await assert.rejects(upload(), refused, "changed");
+  await fs.rm(file);
+  await assert.rejects(upload(), refused, "removed");
+  await fs.writeFile(file, built);
+  await fs.writeFile(path.join(out, "piggy-girl-gang/json/added.json"), built);
+  await assert.rejects(upload(), refused, "added");
+});
+
+test("an empty --out is refused, not taken for a dry run", async () => {
+  const root = await tree({ [`piggy-girl-gang/json/${A}.json`]: source(A) });
+  await assert.rejects(buildJson("piggy-girl-gang", "--from", root, "--out="), (err) => err.code === 2 && /--out is empty/.test(err.stderr));
+});
+
 test("one bad file stops the build, and nothing is written", async () => {
   const root = await tree({
     [`piggy-girl-gang/json/${A}.json`]: source(A),

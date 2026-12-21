@@ -66,7 +66,8 @@ pnpm upload <slug> --from runs/json --only json --dry-run
 - It changes `external_url`, `image`, `properties.files[].uri` and any `piggygang.xyz` in `description`, and leaves every other byte as it was. A source that isn't in `JSON.stringify`'s two-space format is refused, because writing it back would change more.
 - An image moves to the folder of the collection its old host held, under the same file name. Each Piggy Gang file also links the Piggy SOL Gang art it was made from, so `/piggy-gang/json/` needs `/piggy-sol-gang/images/` uploaded too. The build says how many linked images `manifests/` doesn't list yet.
 - Every built file must link its own image, link nothing outside our domains and pass the checks for the Metaplex JSON standard. If one doesn't, the build lists why, writes nothing and exits 1.
-- `<out>/<slug>/` gets `json/`, `json.sha256` (the manifest the upload will save) and `report.json` (each file's changes, old value and new). `<out>/<slug>/` must not exist yet.
+- `<out>/<slug>/` gets `json/`, `json.sha256` (what the build checked) and `report.json` (each file's changes, old value and new). `<out>/<slug>/` must not exist yet.
+- `pnpm upload` refuses JSON that no longer matches the `json.sha256` beside it: a file changed, added or removed since the build. Build it again into a new folder.
 - Pig Mud's JSON is generated instead, because its old hosts are dead (PIG-200).
 
 ## Manifests

@@ -39,6 +39,8 @@ test("an image with no place on the domain is an error", () => {
     "https://assets.piggygang.net.evil.example/piggy-gang/images/1.png",
     "",
     undefined,
+    [PGG_OLD],
+    [PGG_NEW],
   ];
   for (const url of bad) assert.throws(() => imageOnDomain(url), /no place on the domain/, String(url));
 });
@@ -88,12 +90,15 @@ test("a link off our domains is a problem wherever it is", () => {
   assert.deepEqual(linkProblems(built, "piggy-girl-gang", KEY), []);
   assert.match(linkProblems(built, "piggy-girl-gang", "other")[0], /^image is .*, expected .*\/other\.png$/);
   assert.match(linkProblems(built, "piggy-gang", KEY)[0], /^image is /);
-  const links = { "https://x.com/piggysolgang": /links/, "Art: ipfs://abc": /links/, "https://piggygang.net.evil.example/": /links/, "piggygang.xyz": /names piggygang\.xyz/ };
+  const links = { "https://x.com/piggysolgang": /links/, "Art: ipfs://abc": /links/, "https://piggygang.net.evil.example/": /links/, "[site](//example.org/info)": /links \/\/example\.org\/info$/, "piggygang.xyz": /names piggygang\.xyz/ };
   for (const [value, why] of Object.entries(links)) {
     const problems = linkProblems({ ...built, attributes: [{ trait_type: "Link", value }] }, "piggy-girl-gang", KEY);
     assert.equal(problems.length, 1, value);
     assert.match(problems[0], why);
     assert.match(problems[0], /^attributes\[0\]\.value /);
+  }
+  for (const description of ["https://piggygang.net/mud", "[site](//piggygang.net/mud)", "art // code"]) {
+    assert.deepEqual(linkProblems({ ...built, description }, "piggy-girl-gang", KEY), [], description);
   }
 });
 
@@ -103,6 +108,9 @@ test("a built file meets the Metaplex standard", () => {
   const files = [...token().properties.files, { uri: "https://assets.piggygang.net/piggy-sol-gang/images/a.png", type: "image/png" }];
   const creators = [{ address: "5VPGC9GwjG8FtCTigFmCzWY4Wk6qLGayNrxtJj1TYm6U", share: 100 }];
   assert.deepEqual(metaplexProblems(token({ collection: undefined, properties: { files, creators, category: "image" } })), []);
+  // The standard's optional fields.
+  const cdn = [{ ...token().properties.files[0], cdn: false }];
+  assert.deepEqual(metaplexProblems(token({ animation_url: "https://assets.piggygang.net/a.mp4", properties: { files: cdn, category: "image" } })), []);
 });
 
 test("each break with the Metaplex standard is named", () => {
@@ -112,6 +120,7 @@ test("each break with the Metaplex standard is named", () => {
     [{ symbol: "ELEVENCHARS" }, /^symbol:/],
     [{ description: undefined }, /^description:/],
     [{ external_url: "piggygang.net" }, /^external_url:/],
+    [{ animation_url: 42 }, /^animation_url:/],
     [{ seller_fee_basis_points: 10_001 }, /^seller_fee_basis_points:/],
     [{ attributes: undefined }, /^attributes:/],
     [{ attributes: [{ traitType: "Body", value: "Pink" }] }, /^attributes\[0\]\.trait_type:/],
@@ -119,6 +128,9 @@ test("each break with the Metaplex standard is named", () => {
     [{ properties: { ...properties, category: "png" } }, /^properties\.category:/],
     [{ properties: { ...properties, files: [] } }, /^properties\.files:/],
     [{ properties: { ...properties, files: [{ uri: PGG_OLD }] } }, /^properties\.files\[0\]\.type:/],
+    [{ properties: { ...properties, files: [{ uri: PGG_OLD, type: ["image/png"] }] } }, /^properties\.files\[0\]\.type:/],
+    [{ properties: { ...properties, files: [{ uri: PGG_OLD, type: "image/png", cdn: "yes" }] } }, /^properties\.files\[0\]\.cdn:/],
+    [{ properties: { ...properties, creators: [{ address: ["5VPGC9GwjG8FtCTigFmCzWY4Wk6qLGayNrxtJj1TYm6U"], share: 100 }] } }, /^properties\.creators: expected addresses/],
     [{ properties: { ...properties, creators: [{ address: "5VPGC9GwjG8FtCTigFmCzWY4Wk6qLGayNrxtJj1TYm6U", share: 99 }] } }, /^properties\.creators: .*100$/],
   ];
   for (const [fields, why] of cases) {
