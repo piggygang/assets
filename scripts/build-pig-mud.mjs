@@ -3,8 +3,8 @@
 //   pnpm build-pig-mud --mints <list> --rpc <url> [--out <dir>]
 //
 // <list> is the indexer's mint list, config/mainnet-beta/seeds/pig-mud.mints.json, and <url> an RPC
-// endpoint that serves DAS (the public mainnet one does). The name, symbol, creators and royalty come
-// from DAS, which still has them for burned mints. The image and the links are on our domains.
+// endpoint that serves the DAS methods getAsset and getAssetBatch. The name, symbol, creators and
+// royalty come from DAS, which still has them for burned mints. The image and the links are on our domains.
 //
 // Without --out it's a dry run: it builds and checks every file and writes nothing. With --out it
 // writes <out>/pig-mud/, whole or not at all: json/ and json.sha256, which `pnpm upload` holds the
@@ -57,7 +57,8 @@ for (const mint of [...mints].sort(compare)) {
   for (const problem of why) problems.push(`${pathname}: ${problem}`);
 }
 
-const burned = mints.filter((mint) => assets.get(mint)?.token_info?.supply === 0).length;
+// Not every endpoint tells a burn the same way: the public one leaves burnt false and has a supply of 0.
+const burned = mints.filter((mint) => assets.get(mint)?.burnt === true || assets.get(mint)?.token_info?.supply === 0).length;
 console.log(`${SLUG}: ${mints.length} mints, ${burned} of them burned`);
 if (problems.length) {
   for (const problem of problems.slice(0, 20)) console.log(`  ${problem}`);

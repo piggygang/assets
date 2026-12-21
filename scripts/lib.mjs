@@ -147,6 +147,31 @@ export async function writeManifest(name, entries, dir = MANIFESTS) {
   await fs.rename(file + ".tmp", file);
 }
 
+/** The images on the domain that a token's or a collection's JSON links, as store paths. */
+export function linkedImages(json) {
+  const files = json?.properties?.files;
+  const urls = [json?.image, ...(Array.isArray(files) ? files.map((file) => file?.uri) : [])];
+  const ours = urls.filter((url) => typeof url === "string" && url.startsWith(`${ORIGIN}/`));
+  return [...new Set(ours)].map((url) => url.slice(ORIGIN.length + 1));
+}
+
+/** The images among these store paths that the manifests don't list, by the manifest each belongs in. */
+export async function imagesNotUploaded(pathnames) {
+  const byManifest = new Map();
+  for (const pathname of new Set(pathnames)) {
+    const { manifest } = setsOf(pathname.split("/")[0]).images;
+    if (!byManifest.has(manifest)) byManifest.set(manifest, []);
+    byManifest.get(manifest).push(pathname);
+  }
+  const missing = new Map();
+  for (const [name, listed] of byManifest) {
+    const manifest = await readManifest(name);
+    const absent = listed.filter((pathname) => !manifest.has(pathname));
+    if (absent.length) missing.set(name, absent);
+  }
+  return missing;
+}
+
 // Beside the json/ that `pnpm build-json` and `pnpm build-pig-mud` write: the sha256 of each file they checked.
 export const BUILD_MANIFEST = "json.sha256";
 

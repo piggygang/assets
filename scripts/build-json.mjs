@@ -17,7 +17,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { BUILD_MANIFEST, ORIGIN, collectionSlugs, localFiles, pool, readManifest, readVercelConfig, servedStore, setsOf, writeBuild } from "./lib.mjs";
+import { BUILD_MANIFEST, collectionSlugs, imagesNotUploaded, linkedImages, localFiles, pool, readVercelConfig, servedStore, writeBuild } from "./lib.mjs";
 import { diff, formatToken, linkProblems, metaplexProblems, parseSource, rebuild, strayChanges } from "./token-json.mjs";
 
 const USAGE = "usage: pnpm build-json <slug> --from <dir> [--out <dir>]";
@@ -52,7 +52,7 @@ await pool(files, 16, async (file) => {
     const token = rebuild(source);
     file.built = formatToken(token);
     file.changes = diff(source, token);
-    file.images = new Set([token.image, ...(token.properties?.files ?? []).map((f) => f.uri)]);
+    file.images = linkedImages(token);
     const stray = strayChanges(file.changes).map((change) => `${change.path} would change`);
     for (const why of [...stray, ...linkProblems(token, slug, key), ...metaplexProblems(token)]) problems.push(`${file.pathname}: ${why}`);
   } catch (err) {
@@ -70,11 +70,11 @@ if (problems.length) {
 
 const changed = files.filter((file) => file.changes.length);
 const fields = summarize(changed.flatMap((file) => file.changes));
-const missing = await imagesNotUploaded(files);
+const missing = await imagesNotUploaded(files.flatMap((file) => file.images));
 console.log(`  ${changed.length} to change, ${files.length - changed.length} already as built`);
 for (const { field, from, to, count } of fields) console.log(`  ${field}: ${count} × ${from} → ${to}`);
 console.log("  nothing else changes, and every file passes the Metaplex checks");
-for (const [name, count] of missing) console.log(`  ${count} linked images aren't in manifests/${name}: upload them before this JSON`);
+for (const [name, images] of missing) console.log(`  ${images.length} linked images aren't in manifests/${name}: upload them before this JSON`);
 if (!dest) process.exit(0);
 
 const report = { slug, files: files.length, changed: changed.length, fields, changes: Object.fromEntries(changed.map((file) => [file.pathname, file.changes])) };
@@ -93,22 +93,4 @@ function summarize(changes) {
     groups.set(id, group);
   }
   return [...groups.values()].sort((a, b) => b.count - a.count || (a.field < b.field ? -1 : 1));
-}
-
-/** How many of the linked images each images manifest doesn't list, for the manifests that lack some. */
-async function imagesNotUploaded(files) {
-  const byManifest = new Map();
-  for (const url of new Set(files.flatMap((file) => [...file.images]))) {
-    const pathname = url.slice(ORIGIN.length + 1);
-    const { manifest } = setsOf(pathname.split("/")[0]).images;
-    if (!byManifest.has(manifest)) byManifest.set(manifest, []);
-    byManifest.get(manifest).push(pathname);
-  }
-  const counts = [];
-  for (const [name, pathnames] of byManifest) {
-    const listed = await readManifest(name);
-    const count = pathnames.filter((pathname) => !listed.has(pathname)).length;
-    if (count) counts.push([name, count]);
-  }
-  return counts;
 }

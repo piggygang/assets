@@ -10,12 +10,15 @@
 // size at its path; everything else is uploaded, replacing what differs. The manifests are saved as
 // uploads land and on Ctrl-C, so a run that stops part-way continues where it left off.
 //
-// When <dir> comes from `pnpm build-json`, JSON that isn't byte for byte what the build checked is refused.
+// Images go first, and JSON follows only once every image of the run is up. JSON that links an image on
+// the domain is refused when the manifests don't list that image and this run doesn't send it.
+//
+// When <dir> comes from a build, JSON that isn't byte for byte what the build checked is refused.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { BlobServiceNotAvailable, BlobServiceRateLimited, BlobUnknownError, list, put } from "@vercel/blob";
-import { BUILD_MANIFEST, KINDS, changedSinceBuild, collectionSlugs, inSet, localFiles, plan, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256, sleep, writeManifest } from "./lib.mjs";
+import { BUILD_MANIFEST, KINDS, changedSinceBuild, collectionSlugs, imagesNotUploaded, inSet, linkedImages, localFiles, plan, pool, readManifest, readVercelConfig, servedStore, setsOf, sha256, sleep, writeManifest } from "./lib.mjs";
 
 const USAGE = "usage: pnpm upload <slug> --from <dir> [--only images|json|collection] [--dry-run] [--limit <n>] [--concurrency <n>]";
 
@@ -40,8 +43,8 @@ const slugs = collectionSlugs(store);
 const [slug] = positionals;
 if (positionals.length !== 1 || !opts.from) fail(USAGE);
 if (!slugs.includes(slug)) fail(`${slug}: vercel.json does not serve this folder (it serves ${slugs.join(", ")}); add it to the rewrite first`);
-const kinds = opts.only ?? KINDS;
-for (const kind of kinds) if (!KINDS.includes(kind)) fail(`--only ${kind}: expected one of ${KINDS.join(", ")}`);
+for (const kind of opts.only ?? []) if (!KINDS.includes(kind)) fail(`--only ${kind}: expected one of ${KINDS.join(", ")}`);
+const kinds = KINDS.filter((kind) => !opts.only || opts.only.includes(kind));
 const concurrency = Number(opts.concurrency);
 if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 64) fail("--concurrency: a whole number from 1 to 64");
 const limit = opts.limit === undefined ? Infinity : Number(opts.limit);
@@ -62,12 +65,24 @@ await pool(files, 16, async (file) => {
   const bytes = await fs.readFile(file.local);
   file.sha256 = sha256(bytes);
   file.size = bytes.length;
+  if (file.set.kind === "images") return;
+  try {
+    file.images = linkedImages(JSON.parse(bytes));
+  } catch (err) {
+    fail(`${file.pathname}: ${err.message}`);
+  }
 });
 
 // JSON from build-json goes up only as the build checked it. A change later in the run is caught before its put().
 if (kinds.includes("json")) {
   const changed = await changedSinceBuild(root, slug, files.filter((f) => f.set.kind === "json"));
   if (changed.length) fail(`${changed.length} files aren't as ${slug}/${BUILD_MANIFEST} records them, e.g. ${changed[0]}: build the JSON again into a new folder`);
+}
+
+// No JSON goes up before the images it links: they are in the manifests, or in this run and sent first.
+const sending = new Set(files.filter((f) => f.set.kind === "images").map((f) => f.pathname));
+for (const [name, images] of await imagesNotUploaded(files.flatMap((f) => f.images ?? []).filter((p) => !sending.has(p)))) {
+  fail(`the JSON links ${images.length} images that aren't in manifests/${name}, e.g. ${images[0]}: upload them first`);
 }
 
 const manifests = new Map();
@@ -140,49 +155,51 @@ const failures = [];
 let done = 0;
 let sent = 0;
 const started = Date.now();
-await pool(
-  toSend,
-  concurrency,
-  async (action) => {
-    try {
-      const bytes = await fs.readFile(action.local);
-      if (sha256(bytes) !== action.sha256) throw new Error("the file changed on disk during the run");
-      const result = await withRetry(() =>
-        put(action.pathname, bytes, {
-          access: "public",
-          addRandomSuffix: false,
-          allowOverwrite: true,
-          contentType: action.contentType,
-          cacheControlMaxAge: action.set.maxAge,
-        }),
-      );
-      if (new URL(result.url).host !== store.host || result.pathname !== action.pathname) {
-        throw Object.assign(new Error(`stored as ${result.url}, expected https://${store.host}/${action.pathname}`), { fatal: true });
-      }
-      manifests.get(action.set.manifest).set(action.pathname, action.sha256);
-      dirty.add(action.set.manifest);
-      sent += bytes.length;
-    } catch (err) {
-      failures.push(`${action.pathname}: ${err?.message ?? err}`);
-      if (err?.fatal) stopping = true;
-    }
-    done++;
-    if (Date.now() - lastSave > 10_000) await save();
-    if (done % 250 === 0 || done === toSend.length) {
-      const seconds = (Date.now() - started) / 1000;
-      console.log(`  ${done}/${toSend.length}, ${mb(sent)} in ${Math.round(seconds)} s, ${failures.length} failed`);
-    }
-  },
-  () => stopping,
-);
+const imagesToSend = toSend.filter((a) => a.set.kind === "images");
+const jsonToSend = toSend.filter((a) => a.set.kind !== "images");
+await pool(imagesToSend, concurrency, send, () => stopping);
+const imagesFailed = failures.length;
+if (!imagesFailed) await pool(jsonToSend, concurrency, send, () => stopping);
 await saving;
 await save();
 
 const names = [...saved].sort().map((name) => `manifests/${name}`).join(", ");
 console.log(`${slug}: uploaded ${done - failures.length} of ${toSend.length}${stopping ? " (stopped early)" : ""}; ${names ? `saved ${names}` : "no manifest changed"}`);
+if (imagesFailed && jsonToSend.length) console.log(`  ${jsonToSend.length} JSON files not sent, because ${imagesFailed} images failed`);
 for (const failure of failures.slice(0, 20)) console.log(`  failed ${failure}`);
 if (failures.length > 20) console.log(`  … and ${failures.length - 20} more`);
 process.exitCode = failures.length ? 1 : stopping ? 130 : 0;
+
+async function send(action) {
+  try {
+    const bytes = await fs.readFile(action.local);
+    if (sha256(bytes) !== action.sha256) throw new Error("the file changed on disk during the run");
+    const result = await withRetry(() =>
+      put(action.pathname, bytes, {
+        access: "public",
+        addRandomSuffix: false,
+        allowOverwrite: true,
+        contentType: action.contentType,
+        cacheControlMaxAge: action.set.maxAge,
+      }),
+    );
+    if (new URL(result.url).host !== store.host || result.pathname !== action.pathname) {
+      throw Object.assign(new Error(`stored as ${result.url}, expected https://${store.host}/${action.pathname}`), { fatal: true });
+    }
+    manifests.get(action.set.manifest).set(action.pathname, action.sha256);
+    dirty.add(action.set.manifest);
+    sent += bytes.length;
+  } catch (err) {
+    failures.push(`${action.pathname}: ${err?.message ?? err}`);
+    if (err?.fatal) stopping = true;
+  }
+  done++;
+  if (Date.now() - lastSave > 10_000) await save();
+  if (done % 250 === 0 || done === toSend.length) {
+    const seconds = (Date.now() - started) / 1000;
+    console.log(`  ${done}/${toSend.length}, ${mb(sent)} in ${Math.round(seconds)} s, ${failures.length} failed`);
+  }
+}
 
 async function withRetry(fn) {
   for (let attempt = 1; ; attempt++) {

@@ -100,7 +100,9 @@ async function folder(mints) {
 }
 
 const build = (dir, rpc, ...args) => run(process.execPath, [path.join(REPO, "scripts/build-pig-mud.mjs"), "--mints", path.join(dir, "mints.json"), "--rpc", rpc, ...args]);
-const burned = asset(BURNED, 11, { token_info: { supply: 0 } });
+// A burned mint as the public endpoint gives it, and as one that sets the flag and leaves token_info out.
+const burned = asset(BURNED, 11, { burnt: false, token_info: { supply: 0 } });
+const flagged = asset(BURNED, 11, { burnt: true, token_info: undefined });
 
 test("the build writes a file for every listed mint, burned ones too, that upload takes", async (t) => {
   const dir = await folder([LIVE, BURNED]);
@@ -110,6 +112,7 @@ test("the build writes a file for every listed mint, burned ones too, that uploa
   const dry = await build(dir, rpc);
   assert.match(dry.stdout, /2 mints, 1 of them burned\n {2}2 files built/);
   assert.deepEqual(await fs.readdir(dir), ["mints.json"]);
+  assert.match((await build(dir, await das(t, [asset(LIVE, 2), flagged]))).stdout, /2 mints, 1 of them burned\n {2}2 files built/);
 
   await build(dir, rpc, "--out", out);
   assert.deepEqual((await fs.readdir(path.join(out, "pig-mud"))).sort(), ["json", "json.sha256"]);
@@ -120,10 +123,12 @@ test("the build writes a file for every listed mint, burned ones too, that uploa
   assert.equal(recorded.get(`pig-mud/json/${BURNED}.json`), sha256(written));
   await assert.rejects(build(dir, rpc, "--out", out), (err) => err.code === 2 && /already exists/.test(err.stderr));
 
+  await fs.mkdir(path.join(out, "pig-mud/images"));
+  await fs.writeFile(path.join(out, "pig-mud/images/mud.png"), "test image");
   const env = { ...process.env };
   delete env.BLOB_READ_WRITE_TOKEN;
-  const upload = await run(process.execPath, [path.join(REPO, "scripts/upload.mjs"), "pig-mud", "--from", out, "--only", "json", "--dry-run"], { env });
-  assert.match(upload.stdout, /pig-mud: 2 files under/);
+  const upload = await run(process.execPath, [path.join(REPO, "scripts/upload.mjs"), "pig-mud", "--from", out, "--dry-run"], { env });
+  assert.match(upload.stdout, /pig-mud: 3 files under/);
 });
 
 test("a mint DAS doesn't have, or a name used twice, stops the build", async (t) => {
